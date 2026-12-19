@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <title>GLB Studio · 通用截图工作台</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="viewport"></canvas>
+
+    <div id="frameGuideOverlay" class="frame-guide-overlay" aria-hidden="true">
+      <div class="frame-guide-mask fg-top" id="fgMaskTop"></div>
+      <div class="frame-guide-mask fg-right" id="fgMaskRight"></div>
+      <div class="frame-guide-mask fg-bottom" id="fgMaskBottom"></div>
+      <div class="frame-guide-mask fg-left" id="fgMaskLeft"></div>
+      <div class="frame-guide-box" id="fgBox">
+        <div class="fg-grid hidden" id="fgGrid" aria-hidden="true">
+          <span class="fg-grid-line fg-v1"></span>
+          <span class="fg-grid-line fg-v2"></span>
+          <span class="fg-grid-line fg-h1"></span>
+          <span class="fg-grid-line fg-h2"></span>
+        </div>
+        <span class="fg-corner fg-tl"></span>
+        <span class="fg-corner fg-tr"></span>
+        <span class="fg-corner fg-bl"></span>
+        <span class="fg-corner fg-br"></span>
+      </div>
+    </div>
+
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <span class="brand-text">GLB Studio</span>
+        <span class="brand-sub" id="modelName">—</span>
+      </div>
+
+      <div class="topbar-center" role="toolbar" aria-label="视图与变换工具">
+        <div class="tb-seg" id="segTransformMode">
+          <button type="button" class="tb-btn on" data-tmode="select" data-tip="选择" data-key="W" aria-label="选择 (W)"><span class="qi" data-qi="cursor"></span><span>选择</span></button>
+          <button type="button" class="tb-btn" data-tmode="translate" data-tip="移动" data-key="G" aria-label="移动 (G)"><span class="qi" data-qi="expand-cardinal"></span><span>移动</span></button>
+          <button type="button" class="tb-btn" data-tmode="rotate" data-tip="旋转" data-key="R" aria-label="旋转 (R)"><span class="qi" data-qi="refresh"></span><span>旋转</span></button>
+          <button type="button" class="tb-btn" data-tmode="scale" data-tip="缩放" data-key="S" aria-label="缩放 (S)"><span class="qi" data-qi="balance"></span><span>缩放</span></button>
+        </div>
+        <button type="button" class="tb-pill-btn" id="btnTransformSpace" title="切换世界/局部坐标系">世界坐标</button>
+        <span class="tb-sep" aria-hidden="true"></span>
+        <div class="tb-toggles">
+          <button type="button" class="tb-pill-btn" id="btnToggleGrid" title="显示/隐藏地面网格"><span class="qi" data-qi="layout-grid"></span><span>网格</span></button>
+          <button type="button" class="tb-pill-btn" id="btnToggleAxes" title="显示/隐藏三维轴向"><span class="qi" data-qi="axis-3d"></span><span>轴向</span></button>
+          <button type="button" class="tb-pill-btn" id="btnToggleBbox" title="显示/隐藏包围盒"><span class="qi" data-qi="selection"></span><span>包围盒</span></button>
+          <button type="button" class="tb-pill-btn" id="btnToggleSkeleton" title="显示/隐藏骨骼"><span class="qi" data-qi="bone"></span><span>骨骼</span></button>
+          <button type="button" class="tb-pill-btn" id="btnToggleWireframe" title="切换线框渲染"><span class="qi" data-qi="layout-grid-9"></span><span>线框</span></button>
+          <button type="button" class="tb-pill-btn" id="btnToggleMaterial" aria-haspopup="true" aria-expanded="false" title="切换材质显示模式"><span class="qi" data-qi="material-sphere"></span><span>材质</span></button>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <button type="button" class="tb-pill-btn" id="btnToggleAutoOrbit" data-tip="模型自动环绕旋转" data-key="O" aria-label="自动环绕 (O)" aria-pressed="false"><span class="qi" data-qi="orbit"></span><span>自动环绕</span></button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="tb-pill-btn" id="btnCleanPreview" data-tip="纯净预览（Esc 退出）" data-key="C" aria-label="纯净预览 (C)"><span class="qi" data-qi="expand"></span><span>纯净预览</span></button>
+        <div class="stat" id="statFps">-- fps</div>
+        <div class="stat" id="statTri">--</div>
+        <button class="btn primary icon-btn" id="btnShot" title="下载当前画面 PNG (P)"><span class="qi" data-qi="camera"></span><span>截屏</span></button>
+        <button class="btn ghost icon-btn" id="btnShotGrid" title="一键生成四视角（全览、俯视、正视、侧视）多宫格对比截图预览与下载"><span class="qi" data-qi="layout-grid"></span><span>多宫格</span></button>
+        <button class="btn ghost icon-only" id="btnHelp" title="快捷键"><span class="qi" data-qi="question"></span></button>
+      </div>
+    </header>
+
+    <div class="mat-popover hidden" id="materialPopover" role="menu" aria-label="场景材质模式">
+      <button type="button" class="mat-mode-btn on" data-matmode="original" role="menuitemradio" aria-checked="true" title="原始材质颜色（仅作用于场景）">
+        <span class="qi" data-qi="material-sphere"></span>
+        <span class="mat-lbl">原始</span>
+      </button>
+      <button type="button" class="mat-mode-btn" data-matmode="idcolor" role="menuitemradio" aria-checked="false" title="随机分色（仅作用于场景，再次点击可换一组）">
+        <span class="qi" data-qi="mat-idcolor"></span>
+        <span class="mat-lbl">分色</span>
+      </button>
+      <button type="button" class="mat-mode-btn" data-matmode="depth" role="menuitemradio" aria-checked="false" title="深度图 · 近白远黑（仅作用于场景）">
+        <span class="qi" data-qi="mat-depth"></span>
+        <span class="mat-lbl">深度</span>
+      </button>
+      <button type="button" class="mat-mode-btn" data-matmode="hologram" role="menuitemradio" aria-checked="false" title="全息网格（仅作用于场景）">
+        <span class="qi" data-qi="mat-hologram"></span>
+        <span class="mat-lbl">全息</span>
+      </button>
+      <button type="button" class="mat-mode-btn" data-matmode="glass" role="menuitemradio" aria-checked="false" title="半透明玻璃（仅作用于场景）">
+        <span class="qi" data-qi="mat-glass"></span>
+        <span class="mat-lbl">玻璃</span>
+      </button>
+      <button type="button" class="mat-mode-btn" data-matmode="brushed" role="menuitemradio" aria-checked="false" title="金属拉丝（仅作用于场景）">
+        <span class="qi" data-qi="mat-brushed"></span>
+        <span class="mat-lbl">拉丝</span>
+      </button>
+    </div>
+
+    <div class="lens-aspect-menu hidden" id="lensAspectMenu" role="listbox" aria-label="选择镜头尺寸">
+      <div class="lens-menu-group">
+        <div class="lens-menu-group-title">横屏</div>
+        <div class="lens-menu-grid">
+          <button type="button" class="lens-menu-opt on" data-aspect="16:9" role="option" aria-selected="true"><span class="lens-ratio-icon" style="width:16px;height:9px"></span><span class="lens-ratio-txt">16:9</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="4:3" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:15px;height:11px"></span><span class="lens-ratio-txt">4:3</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="3:2" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:15px;height:10px"></span><span class="lens-ratio-txt">3:2</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="7:4" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:16px;height:9px"></span><span class="lens-ratio-txt">7:4</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="2:1" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:16px;height:8px"></span><span class="lens-ratio-txt">2:1</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="21:9" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:18px;height:8px"></span><span class="lens-ratio-txt">21:9</span></button>
+          <button type="button" class="lens-menu-opt is-wide" data-aspect="2.39:1" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:20px;height:8px"></span><span class="lens-ratio-txt">2.39:1</span></button>
+        </div>
+      </div>
+      <div class="lens-menu-group">
+        <div class="lens-menu-group-title">竖屏</div>
+        <div class="lens-menu-grid">
+          <button type="button" class="lens-menu-opt" data-aspect="9:16" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:9px;height:15px"></span><span class="lens-ratio-txt">9:16</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="3:4" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:11px;height:15px"></span><span class="lens-ratio-txt">3:4</span></button>
+          <button type="button" class="lens-menu-opt" data-aspect="2:3" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:10px;height:15px"></span><span class="lens-ratio-txt">2:3</span></button>
+        </div>
+      </div>
+      <div class="lens-menu-group">
+        <div class="lens-menu-group-title">方形</div>
+        <div class="lens-menu-grid">
+          <button type="button" class="lens-menu-opt" data-aspect="1:1" role="option" aria-selected="false"><span class="lens-ratio-icon" style="width:13px;height:13px"></span><span class="lens-ratio-txt">1:1</span></button>
+        </div>
+      </div>
+    </div>
+
+    <button type="button" class="tb-pill-btn clean-exit-btn" id="btnExitCleanPreview" title="退出纯净预览 (C / Esc)">
+      <span class="qi" data-qi="collapse"></span><span>退出纯净预览</span>
+    </button>
+
+    <aside id="panel">
+      <div class="panel-header">
+        <span class="panel-title">场景属性</span>
+      </div>
+      <section class="group">
+        <h3>模型 <span class="tag" id="modelCount">0</span></h3>
+        <button class="btn primary wide" id="btnOpenLocal" title="从本机选择任意 GLB 文件，无需放进源码目录">打开本地 GLB…</button>
+        <select id="modelSelect"></select>
+        <p class="hint">任一方式均可：<b>打开本地 GLB</b> 选本机任意文件 · 下拉选内置模型（自动扫描 <code>src/models/*.glb</code>，丢进目录即出现）· 把 GLB 直接拖进窗口。均无需改代码。</p>
+      </section>
+
+      <section class="group" id="lensFrameGroup">
+        <div class="lens-frame-head">
+          <h3 class="lens-frame-title">镜头设置</h3>
+          <button type="button" class="btn ghost icon-only lens-shot-btn" id="btnLensFrameShot" title="按当前镜头尺寸截图导出 (P)" aria-label="按当前镜头尺寸截图导出">
+            <span class="qi" data-qi="camera"></span>
+          </button>
+        </div>
+        <label class="lens-size-label" for="lensAspectTrigger">镜头尺寸</label>
+        <button type="button" id="lensAspectTrigger" class="lens-aspect-trigger" aria-haspopup="listbox" aria-expanded="false">
+          <span class="lens-trigger-main">
+            <span class="lens-ratio-icon" id="lensTriggerIcon" style="width:16px;height:9px"></span>
+            <span class="lens-trigger-text" id="lensTriggerText">16:9</span>
+            <span class="lens-trigger-group" id="lensTriggerGroup">横屏</span>
+          </span>
+          <span class="qi lens-trigger-chevron" data-qi="chevron-down-s"></span>
+        </button>
+        <div class="lens-check-item">
+          <label class="check lens-check">
+            <input type="checkbox" id="chkShowFrameGuide" />
+            <span>显示取景框</span>
+          </label>
+          <p class="hint lens-hint" id="frameGuideHint">导出完整窗口画面</p>
+        </div>
+        <div class="lens-check-item is-disabled" id="ruleOfThirdsWrap">
+          <label class="check lens-check">
+            <input type="checkbox" id="chkRuleOfThirds" disabled />
+            <span>井字参考</span>
+          </label>
+          <p class="hint lens-hint">三分法构图辅助线</p>
+        </div>
+        <div class="lens-check-item is-disabled" id="frameBlackoutWrap">
+          <label class="check lens-check">
+            <input type="checkbox" id="chkFrameBlackout" disabled />
+            <span>框外全黑</span>
+          </label>
+          <p class="hint lens-hint">只看取景框内的画面</p>
+        </div>
+      </section>
+
+      <section class="group">
+        <h3>图层 <span class="tag" id="layerCount">0</span></h3>
+        <div class="chips" id="layerPresets">
+          <button data-layer="all" class="on">全部显示</button>
+          <button data-layer="noCeiling">无天花</button>
+          <button data-layer="noWalls">无墙</button>
+          <button data-layer="interior">纯室内</button>
+          <button data-layer="furniture">仅家具</button>
+        </div>
+        <div class="layer-list" id="layerList"></div>
+        <label class="check"><input type="checkbox" id="chkClip" /><span>启用剖切平面</span></label>
+        <label class="row"><span>剖切高度</span><input type="range" id="clipHeight" min="5" max="95" step="1" value="45" /><output id="clipHeightOut">45%</output></label>
+        <p class="hint">点分组名前的三角展开逐项控制：墙体默认展开，可单独显隐每一面墙；其他组同样可展开到具体节点。一级勾选框支持半选（部分节点可见）。不改模型、不另存副本。剖切平面从顶部裁掉高于该高度的部分；URL 可写 <code>&amp;hide=wall_east,win2_glass</code>、<code>&amp;layers=noWalls</code>、<code>&amp;clip=1&amp;clipH=45</code>。</p>
+      </section>
+
+      <section class="group" id="materialGroup">
+        <h3>材质编辑 <span class="tag" id="matTargetTag">未选中</span></h3>
+        <div class="mat-empty hint" id="matEmptyHint">点击 3D 模型表面即可选中并实时修改其颜色、金属度、粗糙度与透明度。</div>
+        <div class="mat-controls hidden" id="matControls">
+          <div class="mat-meta">
+            <span class="mat-node-name" id="matNodeName">—</span>
+            <button type="button" class="btn ghost mat-reset-btn" id="btnResetMat" title="还原该材质初始属性">还原</button>
+          </div>
+          <label class="row hidden" id="matSlotRow">
+            <span>材质槽</span>
+            <select id="matSlotSelect" class="mat-slot-select"></select>
+          </label>
+          <label class="row">
+            <span>颜色</span>
+            <input type="color" id="matColor" value="#ffffff" />
+            <output id="matColorOut">#ffffff</output>
+          </label>
+          <label class="row">
+            <span>金属度</span>
+            <input type="range" id="matMetalness" min="0" max="1" step="0.01" value="0" />
+            <output id="matMetalnessOut">0.00</output>
+          </label>
+          <label class="row">
+            <span>粗糙度</span>
+            <input type="range" id="matRoughness" min="0" max="1" step="0.01" value="0.5" />
+            <output id="matRoughnessOut">0.50</output>
+          </label>
+          <label class="row">
+            <span>透明度</span>
+            <input type="range" id="matOpacity" min="0" max="1" step="0.01" value="1" />
+            <output id="matOpacityOut">1.00</output>
+          </label>
+        </div>
+      </section>
+
+      <section class="group">
+        <h3>场景人物 <span class="tag" id="agentCount">0</span></h3>
+        <label class="check"><input type="checkbox" id="chkAgents" checked /><span>显示走动人物（默认开启）</span></label>
+        <label class="row"><span>走动人数</span><input type="range" id="agentN" min="0" max="24" step="1" value="6" /><output id="agentNOut">6</output></label>
+        <label class="row">
+          <span>人物样式</span>
+          <select id="agentStyle" class="agent-style-select">
+            <option value="default" selected>默认方块人</option>
+            <option value="mannequin">简约雕塑人偶</option>
+            <option value="robot">关节机器人</option>
+            <option value="doll">细腻多关节白模</option>
+          </select>
+        </label>
+        <div class="btnrow"><button class="btn" id="btnRerollAgents">重新随机走动</button></div>
+        <p class="hint">打开即有角色走动；取消勾选可隐藏。通用层：长方体身体 + 球头，自动采样可行走区域，随机起坐、走向不同位置、到站停顿，不绕墙转圈。支持下拉切换人物形象样式；不针对任何模型写死坐标；URL 可用 <code>?agents=5</code>。</p>
+      </section>
+
+      <section class="group">
+        <h3>
+          <span>机位</span>
+          <label class="cam-preview-switch" data-tip="开启/关闭机位预览图" data-key="V">
+            <input type="checkbox" id="chkCamPreview" checked />
+            <span class="cam-preview-switch-track" aria-hidden="true"><span class="cam-preview-switch-thumb"></span></span>
+            <span class="cam-preview-switch-label">预览图</span>
+          </label>
+        </h3>
+        <div class="seg" id="segCameraMode">
+          <button data-mode="fly" class="on">穿透漫游</button>
+          <button data-mode="orbit">轨道</button>
+        </div>
+        <p class="hint" id="modeHint">穿透漫游：滚轮前后移动相机 · 左键拖拽转向 · 右键拖拽位移 · WASD 移动 · Q/E 升降 · Shift 加速。无碰撞。</p>
+        <div class="chips" id="camPresets">
+          <button data-cam="overview">全览</button>
+          <button data-cam="top">俯视</button>
+          <button data-cam="front">正视</button>
+          <button data-cam="side">侧视</button>
+          <button data-cam="dutch">荷兰角</button>
+          <button data-cam="iso">45°</button>
+          <button data-cam="inside">入内</button>
+        </div>
+        <label class="row">
+          <span>画幅</span>
+          <select id="sensorFrame" class="focal-select">
+            <option value="fullframe" selected>全画幅 (36×24mm)</option>
+            <option value="medium">中画幅 (43.8×32.9mm)</option>
+            <option value="apsc">APS-C (23.6×15.6mm)</option>
+            <option value="super35">Super 35 (24.9×14mm)</option>
+            <option value="mft">M4/3 (17.3×13mm)</option>
+            <option value="oneinch">1 英寸 (13.2×8.8mm)</option>
+          </select>
+        </label>
+        <label class="row">
+          <span>焦距预设</span>
+          <select id="focalPreset" class="focal-select">
+            <option value="18">18mm · 超广角</option>
+            <option value="24" selected>24mm · 广角（默认）</option>
+            <option value="28">28mm · 建筑空间</option>
+            <option value="35">35mm · 人文标准</option>
+            <option value="50">50mm · 人眼标准</option>
+            <option value="85">85mm · 人像特写</option>
+            <option value="120">120mm · 长焦压缩</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <label class="row"><span id="focalLabel">焦段（全画幅）</span><input type="range" id="focal" min="18" max="120" step="1" value="24" /><output id="focalOut">24mm · 53°</output></label>
+        <p class="hint">滚轮 = 相机前后走位（透视会变）；焦段 = 镜头视角（透视压缩会变），两者独立。URL 可用 <code>&amp;focal=85</code>，旧 <code>&amp;fov=40</code> 仍兼容。</p>
+        <label class="row"><span>移动速度</span><input type="range" id="moveSpeed" min="0.5" max="15" step="0.1" value="3.2" /><output id="moveSpeedOut">3.2</output></label>
+        <label class="row"><span>转向灵敏度</span><input type="range" id="lookSpeed" min="0.2" max="3" step="0.05" value="1" /><output id="lookSpeedOut">1.00</output></label>
+        <div class="btnrow">
+          <button class="btn" id="btnReset">复位机位</button>
+          <button class="btn" id="btnFrame">框取模型</button>
+        </div>
+        <div class="cam-roll-box" id="camRollBox" aria-label="水平倾斜微调">
+          <div class="cam-roll-head">
+            <div class="cam-roll-title-wrap">
+              <span class="cam-roll-title">水平倾斜</span>
+              <span class="cam-roll-target" id="camRollTarget" title="仅影响当前选中的机位或分镜">机位1</span>
+            </div>
+            <div class="cam-roll-actions">
+              <output class="cam-roll-out" id="camRollOut">0°</output>
+              <button type="button" class="btn ghost cam-roll-reset" id="btnResetCamRoll" title="将该机位地平线复位至 0°">复位</button>
+            </div>
+          </div>
+          <div class="cam-roll-slider-wrap">
+            <span class="cam-roll-center-tick" aria-hidden="true"></span>
+            <input type="range" class="cam-roll-slider" id="camRoll" min="-180" max="180" step="1" value="0" aria-label="水平倾斜角度（-180° 至 +180°）" />
+          </div>
+          <div class="cam-roll-scale" aria-hidden="true">
+            <span>-180°</span>
+            <span>0</span>
+            <span>+180°</span>
+          </div>
+        </div>
+        <div class="dir-slot-list" id="directorSlotList"></div>
+      </section>
+
+      <section class="group">
+        <h3>环境贴图</h3>
+        <select id="envPreset">
+          <option value="studio">影棚柔光</option>
+          <option value="city">城市黄昏</option>
+          <option value="dawn">清晨微光</option>
+          <option value="night">夜景霓虹</option>
+          <option value="interior">室内暖光</option>
+          <option value="overcast">阴天灰蓝</option>
+          <option value="gradient">自定义渐变</option>
+          <option value="file">本地 HDRI 文件…</option>
+        </select>
+        <div class="grad-editor" id="gradEditor">
+          <label class="row"><span>顶部</span><input type="color" id="gradTop" value="#4a5a78" /></label>
+          <label class="row"><span>地平</span><input type="color" id="gradMid" value="#8c7f6e" /></label>
+          <label class="row"><span>地面</span><input type="color" id="gradBot" value="#241f1b" /></label>
+        </div>
+        <label class="check"><input type="checkbox" id="chkSky" checked /><span>天空穹顶（最外层）</span></label>
+        <label class="row"><span>天空</span><select id="skyPreset"><option value="clear">晴天</option><option value="golden">黄昏</option><option value="overcast">阴天</option><option value="rain">雨天</option><option value="snow">雪天</option></select></label>
+        <label class="check"><input type="checkbox" id="chkSkyEnv" /><span>用天空作环境光</span></label>
+        <label class="row"><span>环境强度</span><input type="range" id="envIntensity" min="0" max="3" step="0.05" value="1" /><output id="envIntensityOut">1.00</output></label>
+        <label class="row"><span>环境旋转</span><input type="range" id="envRotation" min="0" max="360" step="1" value="0" /><output id="envRotationOut">0°</output></label>
+        <label class="row"><span>背景模糊</span><input type="range" id="bgBlur" min="0" max="1" step="0.01" value="0" /><output id="bgBlurOut">0.00</output></label>
+        <label class="check"><input type="checkbox" id="chkEnvAsBg" checked /><span>环境作为背景</span></label>
+        <label class="check"><input type="checkbox" id="chkShowBg" checked /><span>显示背景</span></label>
+      </section>
+
+      <section class="group">
+        <h3>光源</h3>
+        <div class="seg" id="segLightPreset">
+          <button data-lp="daylight" class="on">日间</button>
+          <button data-lp="golden">黄昏</button>
+          <button data-lp="night">夜间</button>
+          <button data-lp="studio">影棚</button>
+        </div>
+        <label class="row"><span>太阳方位</span><input type="range" id="sunAzimuth" min="0" max="360" step="1" value="135" /><output id="sunAzimuthOut">135°</output></label>
+        <label class="row"><span>太阳高度</span><input type="range" id="sunElevation" min="0" max="90" step="1" value="42" /><output id="sunElevationOut">42°</output></label>
+        <label class="row"><span>太阳强度</span><input type="range" id="sunIntensity" min="0" max="8" step="0.05" value="2.6" /><output id="sunIntensityOut">2.60</output></label>
+        <label class="row"><span>色温 K</span><input type="range" id="sunTemp" min="2000" max="10000" step="50" value="5600" /><output id="sunTempOut">5600K</output></label>
+        <label class="row"><span>阴影柔和</span><input type="range" id="shadowRadius" min="0" max="12" step="0.1" value="2" /><output id="shadowRadiusOut">2.0</output></label>
+        <label class="row"><span>补光强度</span><input type="range" id="fillIntensity" min="0" max="3" step="0.05" value="0.45" /><output id="fillIntensityOut">0.45</output></label>
+        <label class="check"><input type="checkbox" id="chkShadow" checked /><span>开启阴影</span></label>
+      </section>
+
+      <section class="group">
+        <h3>画面</h3>
+        <label class="row"><span>曝光</span><input type="range" id="exposure" min="0.1" max="3" step="0.01" value="1" /><output id="exposureOut">1.00</output></label>
+        <select id="toneMapping">
+          <option value="aces">ACES Filmic</option>
+          <option value="agx">AgX</option>
+          <option value="neutral">Neutral</option>
+          <option value="reinhard">Reinhard</option>
+          <option value="linear">Linear</option>
+        </select>
+        <label class="row"><span>分辨率缩放</span><input type="range" id="pixelRatio" min="0.5" max="2" step="0.1" value="1" /><output id="pixelRatioOut">1.0</output></label>
+        <label class="row">
+          <span>截图模式</span>
+          <select id="shotMode" class="focal-select">
+            <option value="single" selected>单张画面（默认）</option>
+            <option value="grid">四视角多宫格对比</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="chkGrid" /><span>显示地面网格</span></label>
+        <p class="hint" id="shotModeHint">单张截图尺寸 = 浏览器窗口尺寸；多宫格支持生成全览、俯视、正视、侧视 4 视角对比图预览与下载。</p>
+      </section>
+
+      <section class="group" id="postGroup">
+        <h3>后期处理</h3>
+        <label class="row">
+          <span>预设</span>
+          <select id="postPreset" class="post-preset-select">
+            <option value="default">默认平衡</option>
+            <option value="archviz">建筑表现</option>
+            <option value="cinematic">电影质感</option>
+            <option value="product">产品特写</option>
+            <option value="dreamy">柔和光晕</option>
+            <option value="off">全部关闭</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+
+        <div class="post-sub">
+          <label class="check post-head"><input type="checkbox" id="chkBloom" checked /><span>泛光 (Bloom)</span></label>
+          <div class="post-params" id="bloomParams">
+            <label class="row"><span>强度</span><input type="range" id="bloomStrength" min="0" max="2" step="0.02" value="0.16" /><output id="bloomStrengthOut">0.16</output></label>
+            <label class="row"><span>半径</span><input type="range" id="bloomRadius" min="0" max="1.2" step="0.02" value="0.40" /><output id="bloomRadiusOut">0.40</output></label>
+            <label class="row"><span>阈值</span><input type="range" id="bloomThreshold" min="0" max="1.5" step="0.02" value="0.90" /><output id="bloomThresholdOut">0.90</output></label>
+          </div>
+        </div>
+
+        <div class="post-sub">
+          <label class="check post-head"><input type="checkbox" id="chkDof" /><span>景深 (Depth of Field)</span></label>
+          <div class="post-params is-off" id="dofParams">
+            <label class="row"><span>焦距</span><input type="range" id="dofFocus" min="0.5" max="50" step="0.1" value="8.0" /><output id="dofFocusOut">8.0m</output></label>
+            <label class="row"><span>光圈</span><input type="range" id="dofAperture" min="0.0002" max="0.008" step="0.0002" value="0.0020" /><output id="dofApertureOut">0.0020</output></label>
+            <label class="row"><span>模糊度</span><input type="range" id="dofMaxBlur" min="0.002" max="0.03" step="0.001" value="0.012" /><output id="dofMaxBlurOut">0.012</output></label>
+          </div>
+        </div>
+
+        <div class="post-sub">
+          <label class="check post-head"><input type="checkbox" id="chkAo" /><span>环境光遮蔽 (AO)</span></label>
+          <div class="post-params is-off" id="aoParams">
+            <label class="row"><span>强度</span><input type="range" id="aoIntensity" min="0" max="2" step="0.05" value="1.00" /><output id="aoIntensityOut">1.00</output></label>
+            <label class="row"><span>半径</span><input type="range" id="aoRadius" min="0.05" max="2" step="0.05" value="0.35" /><output id="aoRadiusOut">0.35</output></label>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <button class="btn ghost icon-only panel-toggle-btn" id="btnTogglePanel" title="收起/展开面板 (Z)"><span class="qi" id="iconTogglePanel" data-qi="sidebar-left-close"></span></button>
+
+    <div id="hud">
+      <div id="readout">
+        <span id="roPos">x 0.00 · y 0.00 · z 0.00</span>
+        <span id="roHint">左键转向 · 右键位移 · WASD 移动 · Q/E 升降</span>
+      </div>
+    </div>
+
+    <div id="helpOverlay" class="overlay hidden">
+      <div class="help-box">
+        <h2>操作说明 · 通用 GLB 截图工作台</h2>
+        <div class="help-cols">
+          <div>
+            <h4>穿透漫游（默认）</h4>
+            <p>左键拖拽 — 转向</p>
+            <p>右键拖拽 — 位移（画面跟随鼠标）</p>
+            <p>滚轮 — 相机沿视线前进 / 后退</p>
+            <p>W A S D — 前后左右</p>
+            <p>Q / E — 下降 / 上升</p>
+            <p>Shift — 加速 · Shift+R — 复位机位</p>
+            <p>无碰撞，可穿过墙体和家具</p>
+          </div>
+          <div>
+            <h4>轨道 / 工具快捷键</h4>
+            <p>轨道模式：左键旋转 · 右键平移 · 滚轮前后移动</p>
+            <p>W / G / R / S — 选择 / 移动 / 旋转 / 缩放（Blender 一致）</p>
+            <p>V — 开启 / 关闭右下角机位预览图</p>
+            <p>O — 开启 / 关闭模型自动环绕旋转</p>
+            <p>焦段滑块：24mm 广角 → 85mm 长焦，改变透视压缩</p>
+            <p>Z / Y — 收起或展开左 / 右侧边栏面板</p>
+            <p>P — 截屏（PNG 下载） · F / . — 聚焦选中物体原点（未选中则框取全貌）</p>
+            <p>C — 进入 / 退出纯净预览 · Esc — 退出纯净预览 / 返回选择</p>
+            <p>「打开本地 GLB」或拖入 .glb — 载入本机任意模型</p>
+          </div>
+        </div>
+        <h4>URL 参数（自动化截图）</h4>
+        <p class="mono">?model=文件名 &cam=inside &focal=50 &hide=wall_east &sky=clear &env=city &light=golden &agents=5 &w=1920 &h=1080</p>
+        <button class="btn" id="btnCloseHelp">知道了</button>
+      </div>
+    </div>
+
+    <div id="uiTooltip" class="ui-tooltip hidden" role="tooltip"></div>
+    <div id="shotGridOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="四视角多宫格对比截图预览">
+      <div class="shot-grid-modal">
+        <div class="shot-grid-head">
+          <div class="shot-grid-title-wrap">
+            <h2>四视角对比截图预览</h2>
+            <span class="shot-grid-meta" id="shotGridMeta">全览 · 俯视 · 正视 · 侧视</span>
+          </div>
+          <button type="button" class="btn ghost icon-only" id="btnCloseShotGridTop" title="关闭 (Esc)"><span class="qi" data-qi="close"></span></button>
+        </div>
+        <div class="shot-grid-stage">
+          <img id="shotGridPreviewImg" alt="四视角多宫格对比截图预览" />
+        </div>
+        <div class="shot-grid-foot">
+          <label class="check shot-grid-label-chk"><input type="checkbox" id="chkShotGridLabels" checked /><span>显示视角标签</span></label>
+          <div class="shot-grid-actions">
+            <button type="button" class="btn" id="btnRegenShotGrid">重新生成</button>
+            <button type="button" class="btn primary" id="btnDownloadShotGrid">下载 PNG</button>
+            <button type="button" class="btn ghost" id="btnCloseShotGrid">关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="loading"><div class="spinner"></div><span id="loadingText">加载中…</span></div>
+    <div id="dropHint">松开以载入 GLB</div>
+    <input type="file" id="fileInput" accept=".glb" hidden />
+    <input type="file" id="hdrInput" accept=".hdr,.exr" hidden />
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

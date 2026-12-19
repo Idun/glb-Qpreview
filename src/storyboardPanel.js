@@ -1,0 +1,2280 @@
+/* ============================================================
+ * 分镜层（右侧传统分镜稿面板）
+ * - 左栏：保存的机位缩略图、景别、运镜与镜头参数
+ * - 右栏：镜头标题、画面内容/调度说明、关联物体与操作
+ * - 打通：物体点选、快捷景别框取、图层/剖切同步、顺序预演、传统分镜稿 PNG 导出与本地持久化
+ * ==========================================================*/
+import { qingIconSvg } from './qingicon.js';
+import { DOLL_JOINT_DEFS, DOLL_POSE_PRESETS } from './articulatedDoll.js';
+
+const STORAGE_PREFIX = 'glb_studio_storyboard_v1:';
+const COLLAPSED_KEY = 'glb_studio_storyboard_collapsed';
+const PROP_COLLAPSED_KEY = 'glb_studio_prop_form_collapsed';
+const PAGE_SIZE = 4;
+
+export const SHOT_SIZE_OPTIONS = [
+  '大远景',
+  '远景',
+  '全景',
+  '中景',
+  '中近景',
+  '近景',
+  '特写',
+  '大特写',
+  '俯视',
+  '鸟瞰',
+  '平视',
+  '低角度',
+  '入内',
+];
+
+export const QUICK_SHOT_FRAMES = [
+  { key: 'long_shot', label: '远景', shotSize: '远景' },
+  { key: 'full_shot', label: '全景', shotSize: '全景' },
+  { key: 'medium_shot', label: '中景', shotSize: '中景' },
+  { key: 'close_shot', label: '近景', shotSize: '近景' },
+  { key: 'closeup', label: '特写', shotSize: '特写' },
+];
+
+export const CAMERA_MOVE_OPTIONS = [
+  '固定',
+  '推镜',
+  '拉镜',
+  '摇镜',
+  '移镜',
+  '环绕',
+  '漫游',
+];
+
+export const DURATION_OPTIONS = ['1.5s', '2.0s', '3.0s', '5.0s', '8.0s'];
+
+export const PROP_STYLE_OPTIONS = [
+  { key: 'mannequin', label: '简约雕塑人偶', desc: '流线雕塑躯干 · 适合建筑/空间尺度参考' },
+  { key: 'robot', label: '关节机器人', desc: '双足双臂关节 · 适合调度走位与朝向参考' },
+  { key: 'doll', label: '细腻多关节白模', desc: '高精细解剖球形关节白模 · 支持全身调姿' },
+  { key: 'default', label: '默认方块人', desc: '简洁体块人偶 · 适合快速占位与景别测试' },
+];
+
+export const PROP_ROLE_OPTIONS = [
+  { key: 'male', label: '男性' },
+  { key: 'female', label: '女性' },
+  { key: 'child', label: '儿童' },
+];
+
+export const PROP_HEIGHT_OPTIONS = [
+  { key: 'standard', label: '标准身高' },
+  { key: 'tall', label: '偏高' },
+  { key: 'short', label: '偏矮' },
+];
+
+export const PROP_BUILD_OPTIONS = [
+  { key: 'standard', label: '标准体型' },
+  { key: 'heavy', label: '偏胖' },
+  { key: 'slim', label: '偏瘦' },
+];
+
+export const PROP_COLOR_PALETTE = [
+  { hex: '#4a6fa5', label: '晴岚蓝' },
+  { hex: '#c85a48', label: '朱砂红' },
+  { hex: '#3e8e6f', label: '松石绿' },
+  { hex: '#cc8a36', label: '琥珀金' },
+  { hex: '#7a56a6', label: '藤萝紫' },
+  { hex: '#368a96', label: '湖水青' },
+  { hex: '#d46a2c', label: '柿子橙' },
+  { hex: '#b85680', label: '玫瑰粉' },
+];
+
+export const ROBOT_JOINT_DEFS = [
+  {
+    key: 'head',
+    label: '头部',
+    axes: [
+      { axis: 'y', label: '左右转头', min: -75, max: 75 },
+      { axis: 'x', label: '低头 / 抬头', min: -35, max: 45 },
+    ],
+  },
+  {
+    key: 'rightShoulder',
+    label: '右肩',
+    axes: [
+      { axis: 'x', label: '前后摆臂', min: -70, max: 165 },
+      { axis: 'z', label: '向外抬臂', min: -15, max: 145 },
+    ],
+  },
+  {
+    key: 'rightElbow',
+    label: '右肘',
+    axes: [
+      { axis: 'x', label: '屈肘角度', min: 0, max: 145 },
+    ],
+  },
+  {
+    key: 'leftShoulder',
+    label: '左肩',
+    axes: [
+      { axis: 'x', label: '前后摆臂', min: -70, max: 165 },
+      { axis: 'z', label: '向外抬臂', min: -15, max: 145 },
+    ],
+  },
+  {
+    key: 'leftElbow',
+    label: '左肘',
+    axes: [
+      { axis: 'x', label: '屈肘角度', min: 0, max: 145 },
+    ],
+  },
+  {
+    key: 'rightHip',
+    label: '右髋（大腿）',
+    axes: [
+      { axis: 'x', label: '前抬 / 后伸', min: -55, max: 115 },
+      { axis: 'z', label: '向外跨步', min: -15, max: 50 },
+    ],
+  },
+  {
+    key: 'rightKnee',
+    label: '右膝（小腿）',
+    axes: [
+      { axis: 'x', label: '屈膝角度', min: 0, max: 140 },
+    ],
+  },
+  {
+    key: 'leftHip',
+    label: '左髋（大腿）',
+    axes: [
+      { axis: 'x', label: '前抬 / 后伸', min: -55, max: 115 },
+      { axis: 'z', label: '向外跨步', min: -15, max: 50 },
+    ],
+  },
+  {
+    key: 'leftKnee',
+    label: '左膝（小腿）',
+    axes: [
+      { axis: 'x', label: '屈膝角度', min: 0, max: 140 },
+    ],
+  },
+];
+
+export const ROBOT_POSE_PRESETS = [
+  { key: 'stand', label: '站立', pose: {} },
+  {
+    key: 'walk',
+    label: '行走',
+    pose: {
+      head: { y: 6, x: 0 },
+      leftHip: { x: 26, z: 0 },
+      leftKnee: { x: 14 },
+      rightHip: { x: -24, z: 0 },
+      rightKnee: { x: 26 },
+      leftShoulder: { x: -22, z: 6 },
+      leftElbow: { x: 20 },
+      rightShoulder: { x: 28, z: 6 },
+      rightElbow: { x: 32 },
+    },
+  },
+  {
+    key: 'run',
+    label: '奔跑',
+    pose: {
+      head: { y: 0, x: -10 },
+      leftHip: { x: 62, z: 0 },
+      leftKnee: { x: 76 },
+      rightHip: { x: -40, z: 0 },
+      rightKnee: { x: 66 },
+      leftShoulder: { x: -46, z: 8 },
+      leftElbow: { x: 96 },
+      rightShoulder: { x: 60, z: 8 },
+      rightElbow: { x: 104 },
+    },
+  },
+  {
+    key: 'think',
+    label: '思考',
+    pose: {
+      head: { y: -10, x: 14 },
+      rightShoulder: { x: 64, z: -15 },
+      rightElbow: { x: 126 },
+      leftShoulder: { x: 34, z: -18 },
+      leftElbow: { x: 84 },
+      leftHip: { x: 6, z: 4 },
+      rightHip: { x: -6, z: 6 },
+      rightKnee: { x: 10 },
+    },
+  },
+  {
+    key: 'sit',
+    label: '坐姿',
+    pose: {
+      head: { y: 0, x: 6 },
+      leftHip: { x: 88, z: 6 },
+      leftKnee: { x: 88 },
+      rightHip: { x: 88, z: 6 },
+      rightKnee: { x: 88 },
+      leftShoulder: { x: 24, z: 8 },
+      leftElbow: { x: 52 },
+      rightShoulder: { x: 24, z: 8 },
+      rightElbow: { x: 52 },
+    },
+  },
+  {
+    key: 'crouch',
+    label: '蹲姿',
+    pose: {
+      head: { y: 0, x: -14 },
+      leftHip: { x: 72, z: 12 },
+      leftKnee: { x: 112 },
+      rightHip: { x: 72, z: 12 },
+      rightKnee: { x: 112 },
+      leftShoulder: { x: 35, z: 14 },
+      leftElbow: { x: 68 },
+      rightShoulder: { x: 35, z: 14 },
+      rightElbow: { x: 68 },
+    },
+  },
+  {
+    key: 'wave',
+    label: '挥手',
+    pose: {
+      head: { y: -12, x: -8 },
+      rightShoulder: { x: 28, z: 128 },
+      rightElbow: { x: 75 },
+      leftShoulder: { x: -8, z: 10 },
+      leftElbow: { x: 18 },
+      leftHip: { x: 0, z: 4 },
+      rightHip: { x: 0, z: 4 },
+    },
+  },
+  {
+    key: 'akimbo',
+    label: '叉腰',
+    pose: {
+      head: { y: 0, x: -6 },
+      leftShoulder: { x: -12, z: 48 },
+      leftElbow: { x: 82 },
+      rightShoulder: { x: -12, z: 48 },
+      rightElbow: { x: 82 },
+      leftHip: { x: 0, z: 7 },
+      rightHip: { x: 0, z: 7 },
+    },
+  },
+  {
+    key: 'point',
+    label: '指引',
+    pose: {
+      head: { y: -15, x: -4 },
+      rightShoulder: { x: 88, z: 8 },
+      rightElbow: { x: 10 },
+      leftShoulder: { x: -10, z: 12 },
+      leftElbow: { x: 22 },
+      leftHip: { x: 10, z: 0 },
+      rightHip: { x: -10, z: 0 },
+    },
+  },
+  {
+    key: 'crossed',
+    label: '抱臂',
+    pose: {
+      head: { y: -8, x: -2 },
+      leftShoulder: { x: 38, z: -20 },
+      leftElbow: { x: 92 },
+      rightShoulder: { x: 44, z: -20 },
+      rightElbow: { x: 94 },
+      leftHip: { x: 4, z: 6 },
+      rightHip: { x: -4, z: 8 },
+    },
+  },
+  {
+    key: 'salute',
+    label: '敬礼',
+    pose: {
+      head: { y: 0, x: -4 },
+      rightShoulder: { x: 42, z: 80 },
+      rightElbow: { x: 122 },
+      leftShoulder: { x: 0, z: 4 },
+      leftElbow: { x: 10 },
+      leftHip: { x: 0, z: 3 },
+      rightHip: { x: 0, z: 3 },
+    },
+  },
+  {
+    key: 'graceful',
+    label: '律动',
+    pose: {
+      head: { y: -12, x: 8 },
+      rightShoulder: { x: 10, z: 54 },
+      rightElbow: { x: 28 },
+      leftShoulder: { x: 18, z: 98 },
+      leftElbow: { x: 102 },
+      rightHip: { x: -4, z: 22 },
+      rightKnee: { x: 8 },
+      leftHip: { x: 14, z: -6 },
+      leftKnee: { x: 16 },
+    },
+  },
+];
+
+function formatPropDescriptor(role = 'male', height = 'standard', build = 'standard') {
+  const roleMap = { male: '男性', female: '女性', child: '儿童' };
+  const roleText = roleMap[role] || '男性';
+  if (height === 'standard' && build === 'standard') {
+    return `标准${roleText}`;
+  }
+  const hMap = { tall: '偏高', short: '偏矮', standard: '' };
+  const bMap = { heavy: '偏胖', slim: '偏瘦', standard: '' };
+  return `${hMap[height] || ''}${bMap[build] || ''}${roleText}`;
+}
+
+function tintHex(hex, ratioToWhite = 0.4) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return '#6f8ab5';
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  const mix = (c) => Math.round(c + (242 - c) * ratioToWhite);
+  return `#${[mix(r), mix(g), mix(b)].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function shadeHex(hex, factor = 0.48) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return '#253652';
+  const n = parseInt(m[1], 16);
+  const r = Math.round(((n >> 16) & 255) * factor);
+  const g = Math.round(((n >> 8) & 255) * factor);
+  const b = Math.round((n & 255) * factor);
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function propStyleSvg(style, { color = '#4a6fa5', role = 'male', height = 'standard', build = 'standard' } = {}) {
+  const main = color || '#4a6fa5';
+  const light = tintHex(main, 0.46);
+  const dark = shadeHex(main, 0.45);
+  const wMul = build === 'heavy' ? 1.24 : (build === 'slim' ? 0.8 : (role === 'female' ? 0.88 : 1));
+  const hMul = (role === 'child' ? 0.78 : (role === 'female' ? 0.94 : 1)) * (height === 'tall' ? 1.07 : (height === 'short' ? 0.91 : 1));
+  const headMul = role === 'child' ? 1.18 : 1;
+  const transformAttr = `transform="translate(20 35) scale(${wMul.toFixed(2)} ${hMul.toFixed(2)}) translate(-20 -35)"`;
+
+  if (style === 'robot') {
+    const headY = 8.5 + (1 - headMul) * 2;
+    return `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <ellipse cx="20" cy="35" rx="9" ry="2.2" fill="rgba(255,131,38,0.22)"/>
+      <g ${transformAttr}>
+        <circle cx="20" cy="${headY}" r="${(4.1 * headMul).toFixed(2)}" fill="#eceef4" stroke="${light}" stroke-width="1.2"/>
+        <rect x="17" y="${headY - 1}" width="6" height="2" rx="1" fill="${dark}"/>
+        <rect x="14.5" y="13.5" width="11" height="11" rx="2.4" fill="${main}"/>
+        <rect x="17" y="15.5" width="6" height="2.4" rx="0.8" fill="${dark}"/>
+        <rect x="10.2" y="14" width="3.2" height="9.5" rx="1.5" fill="${light}"/>
+        <rect x="26.6" y="14" width="3.2" height="9.5" rx="1.5" fill="${light}"/>
+        <rect x="15" y="25" width="3.8" height="9.2" rx="1.5" fill="${light}"/>
+        <rect x="21.2" y="25" width="3.8" height="9.2" rx="1.5" fill="${light}"/>
+      </g>
+    </svg>`;
+  }
+  if (style === 'doll') {
+    const shell = main;
+    const shellHi = tintHex(shell, 0.38);
+    const shellShade = shadeHex(shell, 0.76);
+    const headY = 7.6 + (1 - headMul) * 1.8;
+    return `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <ellipse cx="20" cy="35.6" rx="9" ry="2.1" fill="rgba(255,131,38,0.22)"/>
+      <g ${transformAttr}>
+        <ellipse cx="20" cy="${headY}" rx="${(3.2 * headMul).toFixed(2)}" ry="${(4.0 * headMul).toFixed(2)}" fill="${shellHi}" stroke="${shellShade}" stroke-width="0.6"/>
+        <circle cx="20" cy="12.2" r="1.15" fill="#32353b"/>
+        <path d="M15.2 14.5c0-1.2 2.1-1.9 4.8-1.9s4.8.7 4.8 1.9l-.8 4.4c-.3.9-1.7 1.4-4 1.4s-3.7-.5-4-1.4l-.8-4.4z" fill="${shell}"/>
+        <path d="M16.7 20.4h6.6l-.5 3.1h-5.6l-.5-3.1z" fill="${shellShade}"/>
+        <path d="M15.8 24.1h8.4l-.9 3.6c-.8.7-5.8.7-6.6 0l-.9-3.6z" fill="${shell}"/>
+        <circle cx="14.2" cy="14.8" r="1.2" fill="#32353b"/>
+        <circle cx="25.8" cy="14.8" r="1.2" fill="#32353b"/>
+        <path d="M13.3 15.6l-1.9 4.4 1.3.7 1.8-4.2z" fill="${shell}"/>
+        <path d="M26.7 15.6l1.9 4.4-1.3.7-1.8-4.2z" fill="${shell}"/>
+        <circle cx="11.8" cy="20.4" r="1.0" fill="#32353b"/>
+        <circle cx="28.2" cy="20.4" r="1.0" fill="#32353b"/>
+        <path d="M11.2 21.1l-1.3 3.9 1.1.5 1.4-3.8z" fill="${shellHi}"/>
+        <path d="M28.8 21.1l1.3 3.9-1.1.5-1.4-3.8z" fill="${shellHi}"/>
+        <circle cx="16.8" cy="26.9" r="1.35" fill="#32353b"/>
+        <circle cx="23.2" cy="26.9" r="1.35" fill="#32353b"/>
+        <path d="M15.7 27.6l-.7 3.6 2.1.2.6-3.7z" fill="${shell}"/>
+        <path d="M24.3 27.6l.7 3.6-2.1.2-.6-3.7z" fill="${shell}"/>
+        <circle cx="15.9" cy="31.5" r="0.95" fill="#32353b"/>
+        <circle cx="24.1" cy="31.5" r="0.95" fill="#32353b"/>
+        <path d="M15.1 32.1l-.5 3.1 2.0.1.3-3.1z" fill="${shellHi}"/>
+        <path d="M24.9 32.1l.5 3.1-2.0.1-.3-3.1z" fill="${shellHi}"/>
+      </g>
+    </svg>`;
+  }
+  if (style === 'default') {
+    return `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <ellipse cx="20" cy="35" rx="8.5" ry="2.2" fill="rgba(255,131,38,0.22)"/>
+      <g ${transformAttr}>
+        <circle cx="20" cy="9" r="${(4.1 * headMul).toFixed(2)}" fill="#e8c9a8"/>
+        <rect x="15" y="14" width="10" height="20.5" rx="1.5" fill="${main}"/>
+      </g>
+    </svg>`;
+  }
+  const waistX = role === 'female' ? 2.4 : (build === 'heavy' ? 0.4 : 1.4);
+  const pathD = `M${(14.2).toFixed(1)} 17.6c0-2.4 2.5-3.9 5.8-3.9s5.8 1.5 5.8 3.9c0 2.6-${waistX.toFixed(1)} 4.8-2 7.5-.7 2.4-.8 5.9-1.2 9.1h-5.2c-.4-3.2-.5-6.7-1.2-9.1-.8-2.7-${(waistX > 1.8 ? 2.0 : 1.6).toFixed(1)}-4.9-2-7.5z`;
+  return `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <ellipse cx="20" cy="35" rx="8.5" ry="2.2" fill="rgba(255,131,38,0.22)"/>
+    <g ${transformAttr}>
+      <ellipse cx="20" cy="8.8" rx="${(3.6 * headMul).toFixed(2)}" ry="${(4.5 * headMul).toFixed(2)}" fill="${light}"/>
+      <circle cx="18.7" cy="8.7" r="0.65" fill="#1e222a"/>
+      <circle cx="21.3" cy="8.7" r="0.65" fill="#1e222a"/>
+      <path d="${pathD}" fill="${main}"/>
+    </g>
+  </svg>`;
+}
+
+function readCollapsedPref() {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeCollapsedPref(collapsed) {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, collapsed ? '1' : '0');
+  } catch {
+    // 忽略存储受限场景
+  }
+}
+
+function readPropCollapsedPref() {
+  try {
+    return localStorage.getItem(PROP_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writePropCollapsedPref(propCollapsed) {
+  try {
+    localStorage.setItem(PROP_COLLAPSED_KEY, propCollapsed ? '1' : '0');
+  } catch {
+    // 忽略存储受限场景
+  }
+}
+
+function padIndex(idx) {
+  return String(idx + 1).padStart(2, '0');
+}
+
+function formatDateTime(ts = Date.now()) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function parseDurationMs(durStr) {
+  const sec = parseFloat(String(durStr || '3.0s'));
+  if (!Number.isFinite(sec) || sec <= 0) return 3000;
+  return Math.max(800, Math.min(15000, Math.round(sec * 1000)));
+}
+
+function wrapTextLines(ctx, text, maxWidth) {
+  const raw = String(text || '').trim();
+  if (!raw) return ['（暂无内容说明）'];
+  const paragraphs = raw.split(/\r?\n/);
+  const lines = [];
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    let line = '';
+    for (const ch of para) {
+      const test = line + ch;
+      if (ctx.measureText(test).width > maxWidth && line) {
+        lines.push(line);
+        line = ch;
+      } else {
+        line = test;
+      }
+    }
+    if (line) lines.push(line);
+  }
+  return lines.length ? lines : ['（暂无内容说明）'];
+}
+
+export function createStoryboardPanel(options) {
+  const {
+    container = document.getElementById('app') || document.body,
+    getContext,
+    onFrameShotSize,
+    onApplyShot,
+    onSelectSubjectByName,
+    onStopPlayback,
+    onPreviewPropDrag,
+    onDropProp,
+    onCancelPropDrag,
+    onClearProps,
+    onRemoveSelectedProp,
+    onSetTransformMode,
+    onSnapSelectedPropToGround,
+    onApplyRobotPosePreset,
+    onSetRobotJoint,
+    onResetRobotPose,
+    onPoseEditorStateChange,
+    onToast,
+  } = options;
+
+  let modelKey = 'default';
+  let shots = [];
+  let activeShotId = null;
+  let currentPage = 0;
+  let propStyle = PROP_STYLE_OPTIONS[0].key;
+  let propRole = 'male';
+  let propHeight = 'standard';
+  let propBuild = 'standard';
+  let propColor = null; // null 表示未指定特定颜色，拖入时自动与前面的模型区分颜色
+  let nextAutoColor = PROP_COLOR_PALETTE[0].hex;
+  let propCollapsed = readPropCollapsedPref();
+  let poseEditorOpen = false;
+  let activeJointKey = 'rightShoulder';
+  let activePoseStyle = '';
+  let syncLayers = true;
+  let collapsed = readCollapsedPref();
+  let isPlaying = false;
+  let playTimer = 0;
+  let playIndex = 0;
+  let exportBlob = null;
+  let exportUrl = '';
+  let exportScope = 'all';
+  let activeDragCleanup = null;
+
+  /* ---------- 1. 构建右侧分镜层面板 DOM ---------- */
+  const panel = document.createElement('aside');
+  panel.id = 'storyboardPanel';
+  panel.className = 'storyboard-panel';
+  panel.setAttribute('aria-label', '分镜层');
+  panel.innerHTML = `
+    <div class="panel-header sb-panel-header">
+      <div class="sb-header-left">
+        <span class="panel-title">分镜层</span>
+        <span class="sb-header-sep" aria-hidden="true">·</span>
+        <span class="sb-count-text" id="sbCountTag">0 镜</span>
+      </div>
+    </div>
+
+    <div class="sb-toolbar">
+      <div class="sb-prop-box" id="sbPropBox">
+        <div class="sb-prop-head">
+          <div class="sb-prop-title-wrap">
+            <button type="button" class="dir-slot-collapse sb-prop-collapse" id="sbPropCollapseBtn" title="收起/展开单人模型表单" aria-expanded="true">
+              ${qingIconSvg('chevron-down-s')}
+            </button>
+            <span class="sb-prop-title" id="sbPropTitle">单人模型</span>
+            <span class="sb-prop-count hidden" id="sbPropCount"></span>
+          </div>
+          <div class="sb-prop-head-tools">
+            <select id="sbPropStyle" class="sb-prop-style" title="选择可拖入场景的单个人物样式">
+              ${PROP_STYLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+            </select>
+            <button type="button" class="sb-act-btn is-danger hidden" id="sbPropClearBtn" title="清空已放入的人物模型">
+              ${qingIconSvg('trash')}
+            </button>
+          </div>
+        </div>
+
+        <div class="sb-prop-body" id="sbPropBody">
+          <div class="sb-prop-traits">
+            <select id="sbPropRole" class="sb-prop-trait" title="选择男女或儿童（默认男性）">
+              ${PROP_ROLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+            </select>
+            <select id="sbPropHeight" class="sb-prop-trait" title="选择人物高矮">
+              ${PROP_HEIGHT_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+            </select>
+            <select id="sbPropBuild" class="sb-prop-trait" title="选择人物胖瘦">
+              ${PROP_BUILD_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+            </select>
+          </div>
+
+          <div class="sb-prop-palette-row" role="group" aria-label="人物模型颜色调色盘">
+            <span class="sb-prop-palette-label">配色</span>
+            <div class="sb-prop-swatches" id="sbPropSwatches">
+              <button type="button" class="sb-swatch-auto is-active" id="sbPropColorAuto" title="自动配色（未指定特定颜色时，每次拖入自动与前面的模型区分颜色）">自动</button>
+              ${PROP_COLOR_PALETTE.map((c) => `
+                <button type="button" class="sb-color-swatch" data-color="${c.hex}" title="${c.label} (${c.hex})" style="background:${c.hex}" aria-label="${c.label}"></button>
+              `).join('')}
+              <label class="sb-swatch-custom" id="sbPropCustomWrap" title="打开调色盘自选任意颜色">
+                <span class="sb-swatch-custom-dot" id="sbPropCustomDot"></span>
+                <input type="color" id="sbPropColorPicker" value="#ff8326" aria-label="自选人物模型颜色" />
+              </label>
+            </div>
+          </div>
+
+          <div class="sb-prop-card" id="sbPropCard" role="button" tabindex="0" title="按住拖入左侧 3D 场景松开即可摆放位置（或点击快速放入）">
+            <div class="sb-prop-thumb" id="sbPropThumb">${propStyleSvg(PROP_STYLE_OPTIONS[0].key)}</div>
+            <div class="sb-prop-meta">
+              <div class="sb-prop-name" id="sbPropName">${PROP_STYLE_OPTIONS[0].label} · 标准男性</div>
+              <div class="sb-prop-hint" id="sbPropHint">按住拖入场景 · 自动区分配色</div>
+            </div>
+            <span class="qi sb-prop-grip" aria-hidden="true">${qingIconSvg('grip')}</span>
+          </div>
+
+          <div class="sb-prop-selected-bar hidden" id="sbPropSelectedBar">
+            <div class="sb-prop-selected-top">
+              <span class="sb-prop-selected-name" id="sbPropSelectedName"></span>
+              <div class="sb-prop-selected-acts">
+                <button type="button" class="sb-prop-mini-btn hidden" id="sbPropPoseBtn" title="调整关节机器人四肢与头部姿势">调姿势</button>
+                <button type="button" class="sb-prop-mini-btn" id="sbPropSnapBtn" title="吸附到地平线地面">落地</button>
+                <button type="button" class="sb-prop-mini-btn" id="sbPropMoveBtn" title="移动选中人物 (G)">移动</button>
+                <button type="button" class="sb-prop-mini-btn" id="sbPropRotBtn" title="旋转朝向 (R)">旋转</button>
+                <button type="button" class="sb-prop-mini-btn is-danger" id="sbPropDelBtn" title="删除选中人物 (Delete)">删除</button>
+              </div>
+            </div>
+
+            <div class="sb-pose-panel hidden" id="sbPosePanel">
+              <div class="sb-pose-presets" id="sbPosePresets">
+                ${ROBOT_POSE_PRESETS.map((p) => `<button type="button" class="sb-pose-preset-btn" data-pose-key="${p.key}">${p.label}</button>`).join('')}
+              </div>
+              <div class="sb-pose-joint-row">
+                <span class="sb-pose-joint-lbl">关节</span>
+                <select id="sbPoseJointSelect" class="sb-pose-joint-select" title="选择要调整的模型关节（也可直接点击 3D 肢体）">
+                  ${ROBOT_JOINT_DEFS.map((j) => `<option value="${j.key}">${j.label}</option>`).join('')}
+                </select>
+                <button type="button" class="sb-pose-preset-btn is-reset" id="sbPoseResetBtn" title="重置所有关节到默认站立姿势">重置</button>
+              </div>
+              <label class="sb-pose-slider-row" id="sbPoseAxisRow1">
+                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl1">角度</span>
+                <input type="range" id="sbPoseAxis1" min="-165" max="165" step="1" value="0" />
+                <output id="sbPoseAxisOut1">0°</output>
+              </label>
+              <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow2">
+                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl2">外展</span>
+                <input type="range" id="sbPoseAxis2" min="-45" max="145" step="1" value="0" />
+                <output id="sbPoseAxisOut2">0°</output>
+              </label>
+              <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow3">
+                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl3">旋转</span>
+                <input type="range" id="sbPoseAxis3" min="-90" max="90" step="1" value="0" />
+                <output id="sbPoseAxisOut3">0°</output>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sb-focus-bar">
+        <span class="sb-focus-subject" id="sbFocusSubject">焦点: 整场景</span>
+        <span class="sb-focus-lens" id="sbFocusLens">24mm · 全景</span>
+      </div>
+
+      <div class="sb-shotsize-row">
+        <span class="sb-shotsize-label">定景别</span>
+        <div class="sb-shotsize-chips" id="sbQuickFraming"></div>
+      </div>
+
+      <div class="sb-record-row">
+        <button type="button" class="btn primary sb-add-btn" id="sbAddBtn">
+          <span class="qi">${qingIconSvg('plus')}</span>
+          <span>记下当前分镜</span>
+        </button>
+        <button type="button" class="btn sb-play-btn" id="sbPlayBtn" title="按分镜顺序自动预演">
+          <span class="qi">${qingIconSvg('play')}</span>
+          <span>预演</span>
+        </button>
+      </div>
+
+      <label class="check sb-sync-chk">
+        <input type="checkbox" id="sbSyncLayers" checked />
+        <span>定位分镜时同步图层与剖切状态</span>
+      </label>
+    </div>
+
+    <div class="sb-sheet-head" aria-hidden="true">
+      <div class="sb-head-left">机位 / 景别</div>
+      <div class="sb-head-right">画面内容 / 说明</div>
+    </div>
+
+    <div class="sb-list" id="sbList"></div>
+
+    <div class="sb-pagination" id="sbPagination" aria-label="分镜分页">
+      <button type="button" class="btn ghost sb-page-nav" id="sbPrevPageBtn" title="上一页">
+        <span class="qi">${qingIconSvg('chevron-left-s')}</span>
+        <span>上一页</span>
+      </button>
+      <div class="sb-page-nums" id="sbPageNums" role="navigation" aria-label="分镜页码"></div>
+      <button type="button" class="btn ghost sb-page-nav" id="sbNextPageBtn" title="下一页">
+        <span>下一页</span>
+        <span class="qi">${qingIconSvg('chevron-right-s')}</span>
+      </button>
+    </div>
+
+    <div class="sb-footer">
+      <button type="button" class="btn primary sb-export-btn" id="sbExportBtn" title="生成传统双栏分镜稿长图预览与下载">
+        <span class="qi">${qingIconSvg('download')}</span>
+        <span>导出分镜图</span>
+      </button>
+      <button type="button" class="btn ghost sb-json-btn" id="sbExportJsonBtn" title="一键导出所有模型已保存的分镜 JSON 配置文件">导出配置</button>
+      <button type="button" class="btn ghost sb-json-btn" id="sbImportJsonBtn" title="导入分镜 JSON 配置文件">导入</button>
+      <button type="button" class="btn ghost sb-clear-btn" id="sbClearBtn" title="清空当前模型分镜">清空</button>
+    </div>
+  `;
+
+  const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.id = 'btnToggleStoryboard';
+  toggleBtn.className = 'btn ghost icon-only storyboard-toggle-btn';
+  toggleBtn.title = '收起/展开分镜层 (Y)';
+  toggleBtn.setAttribute('aria-label', '收起/展开分镜层 (Y)');
+  toggleBtn.innerHTML = `<span class="qi">${qingIconSvg(collapsed ? 'sidebar-right-open' : 'sidebar-right-close')}</span>`;
+
+  const importInput = document.createElement('input');
+  importInput.type = 'file';
+  importInput.accept = '.json,application/json';
+  importInput.hidden = true;
+
+  const exportOverlay = document.createElement('div');
+  exportOverlay.id = 'storyboardExportOverlay';
+  exportOverlay.className = 'overlay hidden';
+  exportOverlay.setAttribute('role', 'dialog');
+  exportOverlay.setAttribute('aria-modal', 'true');
+  exportOverlay.setAttribute('aria-label', '传统分镜稿导出预览');
+  exportOverlay.innerHTML = `
+    <div class="shot-grid-modal sb-export-modal">
+      <div class="shot-grid-head">
+        <div class="shot-grid-title-wrap">
+          <h2>分镜稿导出预览</h2>
+          <span class="shot-grid-meta" id="sbExportMeta">—</span>
+        </div>
+        <div class="shot-grid-actions">
+          <div class="tb-seg sb-export-scope hidden" id="sbExportScopeGroup" role="group" aria-label="导出范围">
+            <button type="button" class="tb-btn on" data-scope="all">全部页</button>
+            <button type="button" class="tb-btn" data-scope="page" id="sbExportPageScopeBtn">仅当前页</button>
+          </div>
+          <button type="button" class="btn ghost icon-only" id="sbCloseExportTop" title="关闭 (Esc)">
+            <span class="qi">${qingIconSvg('close')}</span>
+          </button>
+        </div>
+      </div>
+      <div class="shot-grid-stage sb-export-stage">
+        <img id="sbExportPreviewImg" alt="传统分镜稿导出预览图" />
+      </div>
+      <div class="shot-grid-foot">
+        <span class="hint sb-export-hint">传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明与对象标记。</span>
+        <div class="shot-grid-actions">
+          <button type="button" class="btn primary" id="sbDownloadExportBtn">下载 PNG</button>
+          <button type="button" class="btn ghost" id="sbCloseExportBtn">关闭</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  container.append(panel, toggleBtn, importInput, exportOverlay);
+
+  const elCountTag = panel.querySelector('#sbCountTag');
+  const elPropBox = panel.querySelector('#sbPropBox');
+  const elPropCollapseBtn = panel.querySelector('#sbPropCollapseBtn');
+  const elPropTitle = panel.querySelector('#sbPropTitle');
+  const elPropBody = panel.querySelector('#sbPropBody');
+  const elPropCount = panel.querySelector('#sbPropCount');
+  const elPropStyle = panel.querySelector('#sbPropStyle');
+  const elPropRole = panel.querySelector('#sbPropRole');
+  const elPropHeight = panel.querySelector('#sbPropHeight');
+  const elPropBuild = panel.querySelector('#sbPropBuild');
+  const elPropSwatches = panel.querySelector('#sbPropSwatches');
+  const elPropColorAuto = panel.querySelector('#sbPropColorAuto');
+  const elPropCustomWrap = panel.querySelector('#sbPropCustomWrap');
+  const elPropCustomDot = panel.querySelector('#sbPropCustomDot');
+  const elPropColorPicker = panel.querySelector('#sbPropColorPicker');
+  const elPropClearBtn = panel.querySelector('#sbPropClearBtn');
+  const elPropCard = panel.querySelector('#sbPropCard');
+  const elPropThumb = panel.querySelector('#sbPropThumb');
+  const elPropName = panel.querySelector('#sbPropName');
+  const elPropHint = panel.querySelector('#sbPropHint');
+  const elPropSelectedBar = panel.querySelector('#sbPropSelectedBar');
+  const elPropSelectedName = panel.querySelector('#sbPropSelectedName');
+  const elPropPoseBtn = panel.querySelector('#sbPropPoseBtn');
+  const elPropSnapBtn = panel.querySelector('#sbPropSnapBtn');
+  const elPropMoveBtn = panel.querySelector('#sbPropMoveBtn');
+  const elPropRotBtn = panel.querySelector('#sbPropRotBtn');
+  const elPropDelBtn = panel.querySelector('#sbPropDelBtn');
+  const elPosePanel = panel.querySelector('#sbPosePanel');
+  const elPosePresets = panel.querySelector('#sbPosePresets');
+  const elPoseResetBtn = panel.querySelector('#sbPoseResetBtn');
+  const elPoseJointSelect = panel.querySelector('#sbPoseJointSelect');
+  const elPoseAxisRow1 = panel.querySelector('#sbPoseAxisRow1');
+  const elPoseAxisLbl1 = panel.querySelector('#sbPoseAxisLbl1');
+  const elPoseAxis1 = panel.querySelector('#sbPoseAxis1');
+  const elPoseAxisOut1 = panel.querySelector('#sbPoseAxisOut1');
+  const elPoseAxisRow2 = panel.querySelector('#sbPoseAxisRow2');
+  const elPoseAxisLbl2 = panel.querySelector('#sbPoseAxisLbl2');
+  const elPoseAxis2 = panel.querySelector('#sbPoseAxis2');
+  const elPoseAxisOut2 = panel.querySelector('#sbPoseAxisOut2');
+  const elPoseAxisRow3 = panel.querySelector('#sbPoseAxisRow3');
+  const elPoseAxisLbl3 = panel.querySelector('#sbPoseAxisLbl3');
+  const elPoseAxis3 = panel.querySelector('#sbPoseAxis3');
+  const elPoseAxisOut3 = panel.querySelector('#sbPoseAxisOut3');
+  const elFocusSubject = panel.querySelector('#sbFocusSubject');
+  const elFocusLens = panel.querySelector('#sbFocusLens');
+  const elQuickFraming = panel.querySelector('#sbQuickFraming');
+  const elAddBtn = panel.querySelector('#sbAddBtn');
+  const elPlayBtn = panel.querySelector('#sbPlayBtn');
+  const elSyncChk = panel.querySelector('#sbSyncLayers');
+  const elList = panel.querySelector('#sbList');
+  const elPrevPageBtn = panel.querySelector('#sbPrevPageBtn');
+  const elNextPageBtn = panel.querySelector('#sbNextPageBtn');
+  const elPageNums = panel.querySelector('#sbPageNums');
+  const elExportBtn = panel.querySelector('#sbExportBtn');
+  const elExportJsonBtn = panel.querySelector('#sbExportJsonBtn');
+  const elImportJsonBtn = panel.querySelector('#sbImportJsonBtn');
+  const elClearBtn = panel.querySelector('#sbClearBtn');
+
+  const elExportMeta = exportOverlay.querySelector('#sbExportMeta');
+  const elExportImg = exportOverlay.querySelector('#sbExportPreviewImg');
+  const elExportScopeGroup = exportOverlay.querySelector('#sbExportScopeGroup');
+  const elExportPageScopeBtn = exportOverlay.querySelector('#sbExportPageScopeBtn');
+  const elDownloadExportBtn = exportOverlay.querySelector('#sbDownloadExportBtn');
+  const elCloseExportBtn = exportOverlay.querySelector('#sbCloseExportBtn');
+  const elCloseExportTop = exportOverlay.querySelector('#sbCloseExportTop');
+
+  /* ---------- 2. 快捷景别栏 ---------- */
+  QUICK_SHOT_FRAMES.forEach((item) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sb-chip-btn';
+    btn.dataset.shotKey = item.key;
+    btn.textContent = item.label;
+    btn.title = `按${item.label}框取当前选中物体或整场景`;
+    btn.addEventListener('click', () => {
+      stopPlayback();
+      onFrameShotSize?.(item.key);
+      refreshContextStrip();
+    });
+    elQuickFraming.appendChild(btn);
+  });
+
+  /* ---------- 3. 持久化 ---------- */
+  function storageKey(key = modelKey) {
+    return `${STORAGE_PREFIX}${key || 'default'}`;
+  }
+
+  function saveShots() {
+    try {
+      localStorage.setItem(storageKey(), JSON.stringify(shots));
+    } catch {
+      // 如果图片过大超出配额，退避移除最旧缩略图后再保存
+      try {
+        const trimmed = shots.map((s, i) => (i < shots.length - 8 ? { ...s, thumbnail: '' } : s));
+        localStorage.setItem(storageKey(), JSON.stringify(trimmed));
+      } catch {
+        // 忽略存储受限场景
+      }
+    }
+  }
+
+  function loadShotsForKey(key) {
+    try {
+      const raw = localStorage.getItem(storageKey(key));
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function collectAllSavedStoryboards() {
+    const models = {};
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(STORAGE_PREFIX)) continue;
+        const mKey = k.slice(STORAGE_PREFIX.length) || 'default';
+        try {
+          const parsed = JSON.parse(localStorage.getItem(k) || '[]');
+          if (Array.isArray(parsed) && parsed.length) {
+            models[mKey] = parsed;
+          }
+        } catch {
+          // 忽略损坏条目
+        }
+      }
+    } catch {
+      // 忽略存储受限场景
+    }
+    if (shots.length) {
+      models[modelKey || 'default'] = shots;
+    }
+    return models;
+  }
+
+  function countAllSavedShots() {
+    const models = collectAllSavedStoryboards();
+    return Object.values(models).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+  }
+
+  /* ---------- 4. 上下文与景别自动推断 ---------- */
+  function getPropConfig() {
+    return {
+      style: propStyle,
+      role: propRole,
+      height: propHeight,
+      build: propBuild,
+      color: propColor,
+    };
+  }
+
+  function syncPropCardUI() {
+    const info = PROP_STYLE_OPTIONS.find((item) => item.key === propStyle) || PROP_STYLE_OPTIONS[0];
+    elPropStyle.value = info.key;
+    elPropRole.value = propRole;
+    elPropHeight.value = propHeight;
+    elPropBuild.value = propBuild;
+
+    const activeColor = propColor || nextAutoColor || PROP_COLOR_PALETTE[0].hex;
+    const isAuto = !propColor;
+    const normalizedColor = propColor ? propColor.toLowerCase() : '';
+    let matchedPreset = false;
+
+    elPropColorAuto.classList.toggle('is-active', isAuto);
+    elPropSwatches.querySelectorAll('.sb-color-swatch').forEach((btn) => {
+      const hit = !isAuto && String(btn.dataset.color || '').toLowerCase() === normalizedColor;
+      if (hit) matchedPreset = true;
+      btn.classList.toggle('is-active', hit);
+    });
+    const isCustom = !isAuto && !matchedPreset;
+    elPropCustomWrap.classList.toggle('is-active', isCustom);
+    if (isCustom) {
+      elPropCustomDot.style.background = propColor;
+      elPropColorPicker.value = propColor;
+    } else {
+      elPropCustomDot.style.background = '';
+    }
+
+    elPropThumb.innerHTML = propStyleSvg(info.key, {
+      color: activeColor,
+      role: propRole,
+      height: propHeight,
+      build: propBuild,
+    });
+    elPropName.textContent = `${info.label} · ${formatPropDescriptor(propRole, propHeight, propBuild)}`;
+    elPropHint.textContent = isAuto
+      ? '按住拖入场景 · 自动区分配色'
+      : `按住拖入场景 · 已定色 ${normalizedColor.toUpperCase()}`;
+  }
+
+  function setPropCollapsed(next) {
+    propCollapsed = Boolean(next);
+    writePropCollapsedPref(propCollapsed);
+    elPropBox.classList.toggle('is-collapsed', propCollapsed);
+    elPropBody.classList.toggle('hidden', propCollapsed);
+    elPropCollapseBtn.innerHTML = qingIconSvg(propCollapsed ? 'chevron-right-s' : 'chevron-down-s');
+    elPropCollapseBtn.setAttribute('aria-expanded', String(!propCollapsed));
+  }
+
+  function getJointDefsForStyle(style) {
+    return style === 'doll' ? DOLL_JOINT_DEFS : ROBOT_JOINT_DEFS;
+  }
+
+  function getPosePresetsForStyle(style) {
+    return style === 'doll' ? DOLL_POSE_PRESETS : ROBOT_POSE_PRESETS;
+  }
+
+  function isPosePresetMatched(poseObj, presetPose, jointDefs) {
+    const cur = poseObj && typeof poseObj === 'object' ? poseObj : {};
+    const target = presetPose && typeof presetPose === 'object' ? presetPose : {};
+    for (const j of jointDefs) {
+      const a = cur[j.key] || {};
+      const b = target[j.key] || {};
+      for (const ax of j.axes) {
+        if (Math.round(Number(a[ax.axis] || 0)) !== Math.round(Number(b[ax.axis] || 0))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function syncPoseSchema(style) {
+    const targetStyle = style === 'doll' ? 'doll' : 'robot';
+    if (activePoseStyle === targetStyle) return;
+    activePoseStyle = targetStyle;
+    const presets = getPosePresetsForStyle(targetStyle);
+    const joints = getJointDefsForStyle(targetStyle);
+    elPosePresets.innerHTML = presets
+      .map((p) => `<button type="button" class="sb-pose-preset-btn" data-pose-key="${p.key}">${p.label}</button>`)
+      .join('');
+    elPoseJointSelect.innerHTML = joints.map((j) => `<option value="${j.key}">${j.label}</option>`).join('');
+    if (!joints.some((j) => j.key === activeJointKey)) {
+      activeJointKey = joints[0].key;
+    }
+  }
+
+  function syncPoseControls(poseObj = null, style = activePoseStyle || 'robot') {
+    syncPoseSchema(style);
+    const defs = getJointDefsForStyle(activePoseStyle);
+    const presets = getPosePresetsForStyle(activePoseStyle);
+    elPosePresets.querySelectorAll('[data-pose-key]').forEach((btn) => {
+      const preset = presets.find((p) => p.key === btn.dataset.poseKey);
+      btn.classList.toggle('is-active', Boolean(preset && isPosePresetMatched(poseObj, preset.pose, defs)));
+    });
+    const def = defs.find((j) => j.key === activeJointKey) || defs[0];
+    const jointChanged = elPoseAxis1.dataset.joint !== def.key || elPoseAxis1.dataset.style !== activePoseStyle;
+    activeJointKey = def.key;
+    elPoseJointSelect.value = def.key;
+    const jPose = (poseObj && poseObj[def.key]) || {};
+
+    const bindAxisRow = (rowEl, lblEl, inputEl, outEl, axisDef, forceShow = false) => {
+      if (!axisDef) {
+        rowEl.classList.add('hidden');
+        return;
+      }
+      const val = Math.round(Number(jPose[axisDef.axis] || 0));
+      if (!forceShow) rowEl.classList.remove('hidden');
+      lblEl.textContent = axisDef.label;
+      inputEl.min = String(axisDef.min);
+      inputEl.max = String(axisDef.max);
+      inputEl.dataset.axis = axisDef.axis;
+      inputEl.dataset.joint = def.key;
+      inputEl.dataset.style = activePoseStyle;
+      if (jointChanged || document.activeElement !== inputEl) {
+        inputEl.value = String(val);
+      }
+      outEl.textContent = `${val}°`;
+    };
+
+    bindAxisRow(elPoseAxisRow1, elPoseAxisLbl1, elPoseAxis1, elPoseAxisOut1, def.axes[0], true);
+    bindAxisRow(elPoseAxisRow2, elPoseAxisLbl2, elPoseAxis2, elPoseAxisOut2, def.axes[1], false);
+    bindAxisRow(elPoseAxisRow3, elPoseAxisLbl3, elPoseAxis3, elPoseAxisOut3, def.axes[2], false);
+  }
+
+  function refreshContextStrip() {
+    const ctx = getContext?.();
+    if (!ctx) return;
+    const subjectText = ctx.selectedObjectLabel ? `焦点: ${ctx.selectedObjectLabel}` : '焦点: 整场景';
+    elFocusSubject.textContent = subjectText;
+    elFocusSubject.classList.toggle('has-target', Boolean(ctx.selectedObjectLabel));
+
+    const inferred = ctx.inferShotSize ? ctx.inferShotSize() : '全景';
+    const focalMm = Math.round(ctx.focal || 24);
+    const modeLabel = ctx.camMode === 'fly' ? '漫游' : '轨道';
+    const aspectTag = ctx.showFrameGuide && ctx.lensAspect ? ` · ${ctx.lensAspect}` : '';
+    elFocusLens.textContent = `${focalMm}mm · ${inferred} · ${modeLabel}${aspectTag}`;
+
+    if (ctx.nextAutoPropColor && ctx.nextAutoPropColor !== nextAutoColor) {
+      nextAutoColor = ctx.nextAutoPropColor;
+      syncPropCardUI();
+    }
+
+    const propCount = Number(ctx.propCount || 0);
+    elPropCount.textContent = propCount ? `· 已放 ${propCount}` : '';
+    elPropCount.classList.toggle('hidden', propCount === 0);
+    elPropClearBtn.classList.toggle('hidden', propCount === 0);
+
+    const hasSelectedProp = Boolean(ctx.selectedPropLabel);
+    elPropSelectedBar.classList.toggle('hidden', !hasSelectedProp);
+    if (hasSelectedProp) {
+      elPropSelectedName.textContent = ctx.selectedPropLabel;
+      elPropMoveBtn.classList.toggle('is-active', ctx.transformMode === 'translate');
+      elPropRotBtn.classList.toggle('is-active', ctx.transformMode === 'rotate');
+
+      const isPoseable = ctx.selectedPropStyle === 'robot' || ctx.selectedPropStyle === 'doll';
+      elPropPoseBtn.classList.toggle('hidden', !isPoseable);
+      if (!isPoseable) poseEditorOpen = false;
+      elPropPoseBtn.classList.toggle('is-active', isPoseable && poseEditorOpen);
+      elPosePanel.classList.toggle('hidden', !(isPoseable && poseEditorOpen));
+      if (isPoseable && poseEditorOpen) {
+        syncPoseControls(ctx.selectedPropPose, ctx.selectedPropStyle);
+      }
+    } else {
+      poseEditorOpen = false;
+      elPropPoseBtn.classList.add('hidden');
+      elPosePanel.classList.add('hidden');
+    }
+  }
+
+  /* ---------- 5. 捕获当前分镜 ---------- */
+  function captureShotSnapshot() {
+    const ctx = getContext?.();
+    if (!ctx) return null;
+    const shotSize = ctx.inferShotSize ? ctx.inferShotSize() : '全景';
+    const camMode = ctx.camMode === 'fly' ? 'fly' : 'orbit';
+    const cameraMove = ctx.autoOrbit ? '环绕' : (camMode === 'fly' ? '漫游' : '固定');
+    const subjectLabel = ctx.selectedObjectLabel || '';
+    const subjectRawName = ctx.selectedObjectRawName || '';
+    const subjectMeshIndex = typeof ctx.selectedObjectMeshIndex === 'number' ? ctx.selectedObjectMeshIndex : -1;
+    const nextNum = padIndex(shots.length);
+    const defaultTitle = subjectLabel ? `${subjectLabel} · ${shotSize}` : `镜${nextNum} · ${shotSize}`;
+    const thumbnail = ctx.captureThumbnail ? ctx.captureThumbnail(320, 180) : '';
+
+    return {
+      id: `sb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: defaultTitle,
+      shotSize,
+      cameraMove,
+      duration: '3.0s',
+      notes: '',
+      subjectLabel,
+      subjectRawName,
+      subjectMeshIndex,
+      thumbnail,
+      camera: ctx.captureCameraPose(),
+      sceneState: ctx.captureSceneState(),
+      createdAt: Date.now(),
+    };
+  }
+
+  function addCurrentShot() {
+    stopPlayback();
+    const shot = captureShotSnapshot();
+    if (!shot) return;
+    shots.push(shot);
+    activeShotId = shot.id;
+    currentPage = Math.max(0, Math.ceil(shots.length / PAGE_SIZE) - 1);
+    saveShots();
+    renderList();
+    // 聚焦到新建分镜的内容说明框，方便用户直接写分镜备注
+    const card = elList.querySelector(`[data-shot-id="${shot.id}"]`);
+    card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    card?.querySelector('.sb-notes-input')?.focus();
+    onToast?.(`已记下分镜 ${padIndex(shots.length - 1)}（${shot.shotSize} · ${Math.round(shot.camera.focal || 24)}mm）`);
+  }
+
+  function updateShotFromCurrent(shotId) {
+    stopPlayback();
+    const idx = shots.findIndex((s) => s.id === shotId);
+    if (idx < 0) return;
+    const ctx = getContext?.();
+    if (!ctx) return;
+    const cur = shots[idx];
+    const shotSize = ctx.inferShotSize ? ctx.inferShotSize() : cur.shotSize;
+    cur.shotSize = shotSize;
+    cur.camera = ctx.captureCameraPose();
+    cur.sceneState = ctx.captureSceneState();
+    cur.thumbnail = ctx.captureThumbnail ? ctx.captureThumbnail(320, 180) : cur.thumbnail;
+    if (ctx.selectedObjectLabel) {
+      cur.subjectLabel = ctx.selectedObjectLabel;
+      cur.subjectRawName = ctx.selectedObjectRawName || '';
+      cur.subjectMeshIndex = typeof ctx.selectedObjectMeshIndex === 'number' ? ctx.selectedObjectMeshIndex : -1;
+    } else if (!cur.subjectLabel) {
+      cur.subjectLabel = '';
+      cur.subjectRawName = '';
+      cur.subjectMeshIndex = -1;
+    }
+    activeShotId = cur.id;
+    currentPage = Math.floor(idx / PAGE_SIZE);
+    saveShots();
+    renderList();
+    onToast?.(`已用当前画面更新分镜 ${padIndex(idx)}`);
+  }
+
+  function activateShot(shotId, { fromPlayback = false, onArrival } = {}) {
+    const idx = shots.findIndex((s) => s.id === shotId);
+    if (idx < 0) return;
+    const shot = shots[idx];
+    if (!fromPlayback) stopPlayback();
+    activeShotId = shot.id;
+    const targetPage = Math.floor(idx / PAGE_SIZE);
+    if (targetPage !== currentPage) {
+      currentPage = targetPage;
+      renderList();
+    } else {
+      syncActiveCardUI();
+    }
+    onApplyShot?.(shot, { syncLayers, fromPlayback, onArrival });
+    refreshContextStrip();
+  }
+
+  function moveShot(shotId, delta) {
+    stopPlayback();
+    const idx = shots.findIndex((s) => s.id === shotId);
+    const next = idx + delta;
+    if (idx < 0 || next < 0 || next >= shots.length) return;
+    const [item] = shots.splice(idx, 1);
+    shots.splice(next, 0, item);
+    currentPage = Math.floor(next / PAGE_SIZE);
+    saveShots();
+    renderList();
+  }
+
+  function deleteShot(shotId) {
+    stopPlayback();
+    const idx = shots.findIndex((s) => s.id === shotId);
+    if (idx < 0) return;
+    shots.splice(idx, 1);
+    if (activeShotId === shotId) activeShotId = null;
+    clampPage();
+    saveShots();
+    renderList();
+    onToast?.(`已删除分镜 ${padIndex(idx)}`);
+  }
+
+  /* ---------- 6. 顺序预演 ---------- */
+  function syncPlayButton() {
+    elPlayBtn.classList.toggle('on', isPlaying);
+    elPlayBtn.innerHTML = `
+      <span class="qi">${qingIconSvg(isPlaying ? 'stop' : 'play')}</span>
+      <span>${isPlaying ? '停止' : '预演'}</span>
+    `;
+    elPlayBtn.disabled = !shots.length;
+  }
+
+  function stopPlayback() {
+    if (!isPlaying) return;
+    isPlaying = false;
+    clearTimeout(playTimer);
+    playTimer = 0;
+    onStopPlayback?.();
+    syncPlayButton();
+  }
+
+  function scheduleNextPlaybackStep() {
+    if (!isPlaying || !shots.length) {
+      stopPlayback();
+      return;
+    }
+    const shot = shots[playIndex % shots.length];
+    const currentPlaybackToken = playIndex;
+    const waitMs = parseDurationMs(shot.duration);
+
+    const scheduleAdvance = () => {
+      if (!isPlaying || currentPlaybackToken !== playIndex) return;
+      playTimer = window.setTimeout(() => {
+        if (!isPlaying) return;
+        playIndex += 1;
+        if (playIndex >= shots.length) {
+          stopPlayback();
+          onToast?.('场景分镜漫游预演完成');
+          return;
+        }
+        scheduleNextPlaybackStep();
+      }, waitMs);
+    };
+
+    activateShot(shot.id, {
+      fromPlayback: true,
+      onArrival: scheduleAdvance,
+    });
+    const card = elList.querySelector(`[data-shot-id="${shot.id}"]`);
+    card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function togglePlayback() {
+    if (isPlaying) {
+      stopPlayback();
+      onToast?.('已停止分镜预演');
+      return;
+    }
+    if (!shots.length) {
+      onToast?.('请先记下至少一个分镜');
+      return;
+    }
+    isPlaying = true;
+    const activeIdx = shots.findIndex((s) => s.id === activeShotId);
+    playIndex = activeIdx >= 0 ? activeIdx : 0;
+    syncPlayButton();
+    scheduleNextPlaybackStep();
+  }
+
+  /* ---------- 7. 分页与传统分镜稿列表渲染 ---------- */
+  function getTotalPages() {
+    return Math.max(1, Math.ceil(shots.length / PAGE_SIZE));
+  }
+
+  function clampPage() {
+    currentPage = Math.max(0, Math.min(getTotalPages() - 1, currentPage));
+  }
+
+  function getPageItems(totalPages, activePage) {
+    if (totalPages <= 5) {
+      return Array.from({ length: totalPages }, (_, i) => i);
+    }
+    const pages = new Set([0, totalPages - 1, activePage - 1, activePage, activePage + 1]);
+    const sorted = [...pages].filter((p) => p >= 0 && p < totalPages).sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (i > 0 && sorted[i] - sorted[i - 1] > 1) {
+        out.push('ellipsis');
+      }
+      out.push(sorted[i]);
+    }
+    return out;
+  }
+
+  function goToPage(pageIdx) {
+    const totalPages = getTotalPages();
+    const next = Math.max(0, Math.min(totalPages - 1, Number(pageIdx) || 0));
+    if (next === currentPage) return;
+    currentPage = next;
+    renderList();
+    elList.scrollTop = 0;
+  }
+
+  function renderPagination() {
+    const totalPages = getTotalPages();
+    const hasShots = shots.length > 0;
+    elPrevPageBtn.disabled = !hasShots || currentPage <= 0;
+    elNextPageBtn.disabled = !hasShots || currentPage >= totalPages - 1;
+    elPageNums.innerHTML = '';
+
+    if (!hasShots) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sb-page-num';
+      btn.textContent = '1';
+      btn.disabled = true;
+      elPageNums.appendChild(btn);
+      return;
+    }
+
+    const items = getPageItems(totalPages, currentPage);
+    items.forEach((item) => {
+      if (item === 'ellipsis') {
+        const span = document.createElement('span');
+        span.className = 'sb-page-ellipsis';
+        span.textContent = '…';
+        span.setAttribute('aria-hidden', 'true');
+        elPageNums.appendChild(span);
+        return;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sb-page-num' + (item === currentPage ? ' is-active' : '');
+      btn.textContent = String(item + 1);
+      btn.title = `第 ${item + 1} 页`;
+      if (item === currentPage) {
+        btn.setAttribute('aria-current', 'page');
+      }
+      btn.addEventListener('click', () => goToPage(item));
+      elPageNums.appendChild(btn);
+    });
+  }
+
+  function syncActiveCardUI() {
+    elList.querySelectorAll('.sb-row').forEach((row) => {
+      row.classList.toggle('is-active', row.dataset.shotId === activeShotId);
+    });
+  }
+
+  function renderList() {
+    clampPage();
+    const totalPages = getTotalPages();
+    elCountTag.textContent = shots.length
+      ? `${shots.length} 镜 · 第 ${currentPage + 1}/${totalPages} 页`
+      : '0 镜';
+    elExportBtn.disabled = !shots.length;
+    elExportJsonBtn.disabled = countAllSavedShots() === 0;
+    elClearBtn.disabled = !shots.length;
+    syncPlayButton();
+    renderPagination();
+
+    elList.innerHTML = '';
+    if (!shots.length) {
+      const empty = document.createElement('div');
+      empty.className = 'sb-empty';
+      empty.innerHTML = `
+        <div class="sb-empty-title">暂无保存的分镜</div>
+        <p class="sb-empty-desc">在画面中点击选中场景物品，或调整好角度、焦段与图层剖切后，点击上方「记下当前分镜」即可生成传统分镜稿记录（每页 4 镜）。</p>
+      `;
+      elList.appendChild(empty);
+      return;
+    }
+
+    const pageStart = currentPage * PAGE_SIZE;
+    const pageShots = shots.slice(pageStart, pageStart + PAGE_SIZE);
+
+    pageShots.forEach((shot, localIdx) => {
+      const idx = pageStart + localIdx;
+      const row = document.createElement('article');
+      row.className = 'sb-row' + (shot.id === activeShotId ? ' is-active' : '');
+      row.dataset.shotId = shot.id;
+
+      /* ---- 左栏：机位景别与画面帧 ---- */
+      const left = document.createElement('div');
+      left.className = 'sb-col-left';
+
+      const thumbBtn = document.createElement('button');
+      thumbBtn.type = 'button';
+      thumbBtn.className = 'sb-thumb-btn';
+      thumbBtn.title = '点击定位到该分镜机位';
+
+      if (shot.thumbnail) {
+        const img = document.createElement('img');
+        img.src = shot.thumbnail;
+        img.alt = `镜${padIndex(idx)} ${shot.shotSize}`;
+        thumbBtn.appendChild(img);
+      } else {
+        const fallback = document.createElement('div');
+        fallback.className = 'sb-thumb-fallback';
+        fallback.textContent = `镜 ${padIndex(idx)}`;
+        thumbBtn.appendChild(fallback);
+      }
+
+      const numBadge = document.createElement('span');
+      numBadge.className = 'sb-shot-num';
+      numBadge.textContent = padIndex(idx);
+
+      const hoverMask = document.createElement('span');
+      hoverMask.className = 'sb-thumb-hover';
+      hoverMask.textContent = '定位机位';
+
+      thumbBtn.append(numBadge, hoverMask);
+      thumbBtn.addEventListener('click', () => activateShot(shot.id));
+
+      const specsRow = document.createElement('div');
+      specsRow.className = 'sb-left-selects';
+
+      const sizeSel = document.createElement('select');
+      sizeSel.className = 'sb-mini-select';
+      sizeSel.title = '景别';
+      SHOT_SIZE_OPTIONS.forEach((optLabel) => {
+        const o = document.createElement('option');
+        o.value = optLabel;
+        o.textContent = optLabel;
+        sizeSel.appendChild(o);
+      });
+      if (!SHOT_SIZE_OPTIONS.includes(shot.shotSize)) {
+        const extra = document.createElement('option');
+        extra.value = shot.shotSize;
+        extra.textContent = shot.shotSize;
+        sizeSel.appendChild(extra);
+      }
+      sizeSel.value = shot.shotSize || '全景';
+      sizeSel.addEventListener('change', () => {
+        shot.shotSize = sizeSel.value;
+        saveShots();
+      });
+
+      const moveSel = document.createElement('select');
+      moveSel.className = 'sb-mini-select';
+      moveSel.title = '运镜方式';
+      CAMERA_MOVE_OPTIONS.forEach((optLabel) => {
+        const o = document.createElement('option');
+        o.value = optLabel;
+        o.textContent = optLabel;
+        moveSel.appendChild(o);
+      });
+      moveSel.value = shot.cameraMove || '固定';
+      moveSel.addEventListener('change', () => {
+        shot.cameraMove = moveSel.value;
+        saveShots();
+      });
+
+      specsRow.append(sizeSel, moveSel);
+
+      const lensMeta = document.createElement('div');
+      lensMeta.className = 'sb-lens-meta';
+      const focalVal = Math.round(shot.camera?.focal || 24);
+      const modeVal = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+      const rollVal = Math.round(Number(shot.camera?.roll || 0));
+      const rollText = Math.abs(rollVal) >= 1 ? ` · ${rollVal > 0 ? '+' : ''}${rollVal}°` : '';
+      const frameVal = shot.camera?.sensorFrameLabel || '';
+      lensMeta.textContent = `${focalVal}mm · ${modeVal}${rollText}`;
+      lensMeta.title = frameVal ? `${focalVal}mm · ${frameVal} · ${modeVal}${rollText}` : lensMeta.textContent;
+
+      left.append(thumbBtn, specsRow, lensMeta);
+
+      /* ---- 右栏：内容说明与对象关联 ---- */
+      const right = document.createElement('div');
+      right.className = 'sb-col-right';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'sb-title-row';
+
+      const titleInput = document.createElement('input');
+      titleInput.type = 'text';
+      titleInput.className = 'sb-title-input';
+      titleInput.placeholder = '镜头标题（如：主建筑入口）';
+      titleInput.value = shot.title || '';
+      titleInput.addEventListener('input', () => {
+        shot.title = titleInput.value;
+        saveShots();
+      });
+
+      const durSel = document.createElement('select');
+      durSel.className = 'sb-dur-select';
+      durSel.title = '预演停留时长';
+      DURATION_OPTIONS.forEach((d) => {
+        const o = document.createElement('option');
+        o.value = d;
+        o.textContent = d;
+        durSel.appendChild(o);
+      });
+      durSel.value = DURATION_OPTIONS.includes(shot.duration) ? shot.duration : '3.0s';
+      durSel.addEventListener('change', () => {
+        shot.duration = durSel.value;
+        saveShots();
+      });
+
+      titleRow.append(titleInput, durSel);
+
+      const notesInput = document.createElement('textarea');
+      notesInput.className = 'sb-notes-input';
+      notesInput.rows = 3;
+      notesInput.placeholder = '填写画面内容、主体调度、材质重点或光线说明…';
+      notesInput.value = shot.notes || '';
+      notesInput.addEventListener('input', () => {
+        shot.notes = notesInput.value;
+        saveShots();
+      });
+
+      const bottomRow = document.createElement('div');
+      bottomRow.className = 'sb-row-foot';
+
+      if (shot.subjectLabel) {
+        const subjBtn = document.createElement('button');
+        subjBtn.type = 'button';
+        subjBtn.className = 'sb-subject-link';
+        subjBtn.title = `选中场景物品：${shot.subjectLabel}`;
+        subjBtn.innerHTML = `<span class="qi">${qingIconSvg('focus')}</span><span class="sb-subject-txt"></span>`;
+        subjBtn.querySelector('.sb-subject-txt').textContent = shot.subjectLabel;
+        subjBtn.addEventListener('click', () => {
+          onSelectSubjectByName?.(shot.subjectRawName, shot.subjectMeshIndex);
+        });
+        bottomRow.appendChild(subjBtn);
+      } else {
+        const subjSpan = document.createElement('span');
+        subjSpan.className = 'sb-subject-plain';
+        const clipTag = shot.sceneState?.clipOn ? ` · 剖切${shot.sceneState.clipHeight}%` : '';
+        subjSpan.textContent = `整场景${clipTag}`;
+        bottomRow.appendChild(subjSpan);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'sb-row-actions';
+
+      const btnUpdate = document.createElement('button');
+      btnUpdate.type = 'button';
+      btnUpdate.className = 'sb-act-btn';
+      btnUpdate.title = '用当前视窗机位与画面覆盖更新该分镜';
+      btnUpdate.innerHTML = qingIconSvg('refresh');
+      btnUpdate.addEventListener('click', () => updateShotFromCurrent(shot.id));
+
+      const btnUp = document.createElement('button');
+      btnUp.type = 'button';
+      btnUp.className = 'sb-act-btn';
+      btnUp.title = '上移';
+      btnUp.disabled = idx === 0;
+      btnUp.innerHTML = qingIconSvg('arrow-up');
+      btnUp.addEventListener('click', () => moveShot(shot.id, -1));
+
+      const btnDown = document.createElement('button');
+      btnDown.type = 'button';
+      btnDown.className = 'sb-act-btn';
+      btnDown.title = '下移';
+      btnDown.disabled = idx === shots.length - 1;
+      btnDown.innerHTML = qingIconSvg('arrow-down');
+      btnDown.addEventListener('click', () => moveShot(shot.id, 1));
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'sb-act-btn is-danger';
+      btnDel.title = '删除该分镜';
+      btnDel.innerHTML = qingIconSvg('trash');
+      btnDel.addEventListener('click', () => deleteShot(shot.id));
+
+      actions.append(btnUpdate, btnUp, btnDown, btnDel);
+      bottomRow.appendChild(actions);
+
+      right.append(titleRow, notesInput, bottomRow);
+      row.append(left, right);
+      elList.appendChild(row);
+    });
+  }
+
+  /* ---------- 8. 导出传统分镜稿 PNG（纸面双栏表格排版） ---------- */
+  function loadImageAsync(src) {
+    return new Promise((resolve) => {
+      if (!src) { resolve(null); return; }
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function revokeExportUrl() {
+    if (exportUrl) {
+      URL.revokeObjectURL(exportUrl);
+      exportUrl = '';
+    }
+  }
+
+  function closeExportOverlay() {
+    exportOverlay.classList.add('hidden');
+  }
+
+  async function renderStoryboardSheetPreview() {
+    if (!shots.length) {
+      onToast?.('请先记下至少一个分镜');
+      return;
+    }
+    const totalPages = getTotalPages();
+    const ctxInfo = getContext?.() || {};
+    const sheetW = 1440;
+    const marginX = 44;
+    const headerH = 104;
+    const colHeaderH = 38;
+    const colNumW = 86;
+    const colLeftW = 440;
+    const colRightW = sheetW - marginX * 2 - colNumW - colLeftW;
+    const thumbW = 392;
+    const thumbH = 220;
+    const pageFooterH = 44;
+    const pageGapH = 36;
+
+    if (totalPages <= 1) exportScope = 'all';
+    elExportScopeGroup.classList.toggle('hidden', totalPages <= 1);
+    elExportPageScopeBtn.textContent = `仅当前第 ${currentPage + 1} 页`;
+    elExportScopeGroup.querySelectorAll('[data-scope]').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.scope === exportScope);
+    });
+
+    const pagesToRender = [];
+    if (exportScope === 'page') {
+      const start = currentPage * PAGE_SIZE;
+      pagesToRender.push({
+        pageNumber: currentPage + 1,
+        entries: shots.slice(start, start + PAGE_SIZE).map((shot, i) => ({ shot, idx: start + i })),
+      });
+    } else {
+      for (let p = 0; p < totalPages; p += 1) {
+        const start = p * PAGE_SIZE;
+        pagesToRender.push({
+          pageNumber: p + 1,
+          entries: shots.slice(start, start + PAGE_SIZE).map((shot, i) => ({ shot, idx: start + i })),
+        });
+      }
+    }
+
+    const loadedImgs = await Promise.all(shots.map((s) => loadImageAsync(s.thumbnail)));
+
+    // 预测量每行高度，按每页 4 镜计算各分页高度
+    const measureCanvas = document.createElement('canvas');
+    const mctx = measureCanvas.getContext('2d');
+    mctx.font = '400 17px "PingFang SC", "Microsoft YaHei", sans-serif';
+    const rowMetaMap = new Map();
+    shots.forEach((shot, idx) => {
+      const lines = wrapTextLines(mctx, shot.notes, colRightW - 56);
+      const textBlockH = 56 + lines.length * 26 + 44;
+      const minLeftH = thumbH + 74;
+      const rowH = Math.max(minLeftH, textBlockH, 294);
+      rowMetaMap.set(idx, { lines, rowH });
+    });
+
+    const pageLayouts = pagesToRender.map((pg) => {
+      const rowsH = pg.entries.reduce((sum, entry) => sum + rowMetaMap.get(entry.idx).rowH, 0);
+      const pageH = headerH + colHeaderH + rowsH + pageFooterH;
+      return { ...pg, rowsH, pageH };
+    });
+
+    const totalH = pageLayouts.reduce((sum, p, i) => sum + p.pageH + (i > 0 ? pageGapH : 0), 0);
+
+    const out = document.createElement('canvas');
+    out.width = sheetW;
+    out.height = totalH;
+    const ctx = out.getContext('2d');
+
+    ctx.fillStyle = '#e6e2d8';
+    ctx.fillRect(0, 0, sheetW, totalH);
+
+    let pageTopY = 0;
+    pageLayouts.forEach((pg) => {
+      // 单页纸面底色
+      ctx.fillStyle = '#f8f7f3';
+      ctx.fillRect(0, pageTopY, sheetW, pg.pageH);
+
+      // 页眉标题栏
+      ctx.fillStyle = '#1e1e20';
+      ctx.font = '700 26px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('分镜脚本 · 机位景别表', marginX, pageTopY + 40);
+
+      ctx.fillStyle = '#66645e';
+      ctx.font = '500 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+      const metaText = `场景模型：${ctxInfo.modelName || modelKey}    ·    第 ${pg.pageNumber}/${totalPages} 页（共 ${shots.length} 镜 · 每页 ${PAGE_SIZE} 镜）    ·    导出时间：${formatDateTime()}`;
+      ctx.fillText(metaText, marginX, pageTopY + 74);
+
+      // 表格外框与表头
+      const tableX = marginX;
+      const tableY = pageTopY + headerH;
+      const tableW = sheetW - marginX * 2;
+      const tableH = colHeaderH + pg.rowsH;
+
+      ctx.fillStyle = '#eceae2';
+      ctx.fillRect(tableX, tableY, tableW, colHeaderH);
+
+      ctx.strokeStyle = '#c4bfb4';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(tableX, tableY, tableW, tableH);
+
+      ctx.fillStyle = '#33312d';
+      ctx.font = '600 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('镜号', tableX + 24, tableY + colHeaderH / 2);
+      ctx.fillText('机位与景别参数', tableX + colNumW + 24, tableY + colHeaderH / 2);
+      ctx.fillText('画面内容与调度说明', tableX + colNumW + colLeftW + 24, tableY + colHeaderH / 2);
+
+      // 竖线分隔
+      ctx.beginPath();
+      ctx.moveTo(tableX + colNumW, tableY);
+      ctx.lineTo(tableX + colNumW, tableY + tableH);
+      ctx.moveTo(tableX + colNumW + colLeftW, tableY);
+      ctx.lineTo(tableX + colNumW + colLeftW, tableY + tableH);
+      ctx.moveTo(tableX, tableY + colHeaderH);
+      ctx.lineTo(tableX + tableW, tableY + colHeaderH);
+      ctx.stroke();
+
+      let curY = tableY + colHeaderH;
+      pg.entries.forEach(({ shot, idx }, localIdx) => {
+        const { lines, rowH } = rowMetaMap.get(idx);
+
+        if (localIdx % 2 === 1) {
+          ctx.fillStyle = '#f3f1eb';
+          ctx.fillRect(tableX + 1, curY + 1, tableW - 2, rowH - 2);
+        }
+
+        // 第 1 列：镜号与时长
+        ctx.fillStyle = '#d96b14';
+        ctx.font = '700 24px ui-monospace, Menlo, Consolas, monospace';
+        ctx.textBaseline = 'top';
+        ctx.fillText(padIndex(idx), tableX + 24, curY + 26);
+
+        ctx.fillStyle = '#6c6860';
+        ctx.font = '500 13px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(shot.duration || '3.0s', tableX + 24, curY + 62);
+
+        // 第 2 列：画面缩略图 + 景别/焦段参数
+        const lx = tableX + colNumW + 24;
+        const ly = curY + 18;
+        ctx.fillStyle = '#141415';
+        ctx.fillRect(lx, ly, thumbW, thumbH);
+        const img = loadedImgs[idx];
+        if (img) {
+          const boxAspect = thumbW / thumbH;
+          const imgAspect = (img.naturalWidth || thumbW) / Math.max(1, img.naturalHeight || thumbH);
+          let dw = thumbW, dh = thumbH, dx = lx, dy = ly;
+          if (imgAspect > boxAspect) {
+            dh = Math.max(1, Math.round(thumbW / imgAspect));
+            dy = ly + Math.round((thumbH - dh) / 2);
+          } else if (imgAspect < boxAspect) {
+            dw = Math.max(1, Math.round(thumbH * imgAspect));
+            dx = lx + Math.round((thumbW - dw) / 2);
+          }
+          ctx.drawImage(img, dx, dy, dw, dh);
+        } else {
+          ctx.fillStyle = '#a0a0a0';
+          ctx.font = '500 15px "PingFang SC", sans-serif';
+          ctx.fillText('无画面缩略图', lx + 148, ly + 102);
+        }
+        ctx.strokeStyle = '#b9b4a8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx, ly, thumbW, thumbH);
+
+        const focalMm = Math.round(shot.camera?.focal || 24);
+        const modeName = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+        const frameName = shot.camera?.sensorFrameLabel || '全画幅';
+        const aspectLabel = shot.camera?.lensAspect || ctxInfo.lensAspect || '16:9';
+        ctx.fillStyle = '#1f1e1c';
+        ctx.font = '600 15px "PingFang SC", "Microsoft YaHei", sans-serif';
+        ctx.fillText(`景别：${shot.shotSize || '全景'}    运镜：${shot.cameraMove || '固定'}`, lx, ly + thumbH + 14);
+        ctx.fillStyle = '#66635c';
+        ctx.font = '400 13px ui-monospace, Menlo, Consolas, monospace';
+        ctx.fillText(`${focalMm}mm · ${frameName} · ${aspectLabel} · ${modeName}`, lx, ly + thumbH + 38);
+
+        // 第 3 列：标题、对象、内容说明
+        const rx = tableX + colNumW + colLeftW + 28;
+        const ry = curY + 22;
+
+        ctx.fillStyle = '#1b1a18';
+        ctx.font = '700 19px "PingFang SC", "Microsoft YaHei", sans-serif';
+        ctx.fillText(shot.title || `分镜 ${padIndex(idx)}`, rx, ry);
+
+        ctx.fillStyle = '#756f66';
+        ctx.font = '500 13px "PingFang SC", "Microsoft YaHei", sans-serif';
+        const subjInfo = shot.subjectLabel ? `绑定对象：${shot.subjectLabel}` : '对象：整场景';
+        const clipInfo = shot.sceneState?.clipOn ? `    ·    剖切高度 ${shot.sceneState.clipHeight}%` : '';
+        ctx.fillText(`${subjInfo}${clipInfo}`, rx, ry + 30);
+
+        ctx.fillStyle = '#2d2b28';
+        ctx.font = '400 16px "PingFang SC", "Microsoft YaHei", sans-serif';
+        lines.forEach((ln, li) => {
+          ctx.fillText(ln, rx, ry + 64 + li * 26);
+        });
+
+        curY += rowH;
+        if (localIdx < pg.entries.length - 1) {
+          ctx.strokeStyle = '#d3cec4';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(tableX, curY);
+          ctx.lineTo(tableX + tableW, curY);
+          ctx.stroke();
+        }
+      });
+
+      // 页脚（显示当前页码与总页数）
+      ctx.fillStyle = '#8b867d';
+      ctx.font = '400 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('由 GLB Studio 分镜层导出', marginX, pageTopY + pg.pageH - pageFooterH / 2);
+      ctx.textAlign = 'right';
+      ctx.fillText(`第 ${pg.pageNumber} 页 / 共 ${totalPages} 页`, sheetW - marginX, pageTopY + pg.pageH - pageFooterH / 2);
+      ctx.textAlign = 'left';
+
+      pageTopY += pg.pageH + pageGapH;
+    });
+
+    out.toBlob((blob) => {
+      if (!blob) {
+        onToast?.('生成分镜稿图片失败');
+        return;
+      }
+      exportBlob = blob;
+      revokeExportUrl();
+      exportUrl = URL.createObjectURL(blob);
+      elExportImg.src = exportUrl;
+      const scopeDesc = exportScope === 'page'
+        ? `第 ${currentPage + 1}/${totalPages} 页 · ${pageLayouts[0].entries.length} 镜`
+        : `共 ${totalPages} 页 · ${shots.length} 镜`;
+      elExportMeta.textContent = `${sheetW} × ${totalH} px · ${scopeDesc}`;
+      exportOverlay.classList.remove('hidden');
+    }, 'image/png');
+  }
+
+  function openStoryboardSheetPreview() {
+    exportScope = 'all';
+    return renderStoryboardSheetPreview();
+  }
+
+  function downloadExportPng() {
+    if (!exportBlob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(exportBlob);
+    const base = (modelKey.replace(/\.(glb|gltf)$/i, '') || 'storyboard').replace(/[\\/:*?"<>|]/g, '_');
+    a.download = `${base}-storyboard-${Date.now()}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    onToast?.('已下载分镜稿 PNG');
+  }
+
+  /* ---------- 9. 一键导出所有已保存分镜 JSON / 导入 ---------- */
+  function exportJson() {
+    const models = collectAllSavedStoryboards();
+    const modelNames = Object.keys(models);
+    const totalShots = modelNames.reduce((sum, key) => sum + models[key].length, 0);
+    if (!totalShots) {
+      onToast?.('暂无已保存的分镜数据可导出');
+      return;
+    }
+    const payload = {
+      version: 2,
+      type: 'glb-studio-storyboards',
+      exportedAt: new Date().toISOString(),
+      activeModelKey: modelKey,
+      modelCount: modelNames.length,
+      totalShots,
+      models,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `glb-studio-storyboards-${Date.now()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    onToast?.(`已一键导出 ${modelNames.length} 个模型共 ${totalShots} 条分镜配置`);
+  }
+
+  function importJsonFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ''));
+        if (parsed && parsed.models && typeof parsed.models === 'object') {
+          let importedModels = 0;
+          let importedShots = 0;
+          stopPlayback();
+          Object.entries(parsed.models).forEach(([mKey, list]) => {
+            if (!Array.isArray(list)) return;
+            const valid = list.filter((item) => item && item.camera && Array.isArray(item.camera.position));
+            if (!valid.length) return;
+            try {
+              localStorage.setItem(storageKey(mKey), JSON.stringify(valid));
+            } catch {
+              // 忽略存储受限场景
+            }
+            if (mKey === modelKey) {
+              shots = valid;
+              activeShotId = shots[0]?.id || null;
+              currentPage = 0;
+            }
+            importedModels += 1;
+            importedShots += valid.length;
+          });
+          if (!importedShots) {
+            onToast?.('配置文件中未包含有效的分镜数据');
+            return;
+          }
+          renderList();
+          onToast?.(`已导入 ${importedModels} 个模型共 ${importedShots} 条分镜配置`);
+          return;
+        }
+        const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.shots) ? parsed.shots : null);
+        if (!list) {
+          onToast?.('JSON 格式不正确');
+          return;
+        }
+        stopPlayback();
+        shots = list.filter((item) => item && item.camera && Array.isArray(item.camera.position));
+        activeShotId = shots[0]?.id || null;
+        currentPage = 0;
+        saveShots();
+        renderList();
+        onToast?.(`已导入 ${shots.length} 条分镜`);
+      } catch {
+        onToast?.('分镜 JSON 解析失败');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  /* ---------- 10. 收起 / 展开 ---------- */
+  function setCollapsed(next) {
+    collapsed = Boolean(next);
+    writeCollapsedPref(collapsed);
+    document.body.classList.toggle('storyboard-hidden', collapsed);
+    toggleBtn.innerHTML = `<span class="qi">${qingIconSvg(collapsed ? 'sidebar-right-open' : 'sidebar-right-close')}</span>`;
+  }
+
+  setCollapsed(collapsed);
+  setPropCollapsed(propCollapsed);
+
+  /* ---------- 11. 事件绑定 ---------- */
+  elPropCollapseBtn.addEventListener('click', () => setPropCollapsed(!propCollapsed));
+  elPropTitle.addEventListener('click', () => setPropCollapsed(!propCollapsed));
+
+  elPropStyle.addEventListener('change', () => {
+    propStyle = elPropStyle.value || PROP_STYLE_OPTIONS[0].key;
+    syncPropCardUI();
+  });
+  elPropRole.addEventListener('change', () => {
+    propRole = elPropRole.value || 'male';
+    syncPropCardUI();
+  });
+  elPropHeight.addEventListener('change', () => {
+    propHeight = elPropHeight.value || 'standard';
+    syncPropCardUI();
+  });
+  elPropBuild.addEventListener('change', () => {
+    propBuild = elPropBuild.value || 'standard';
+    syncPropCardUI();
+  });
+
+  elPropColorAuto.addEventListener('click', () => {
+    propColor = null;
+    syncPropCardUI();
+  });
+  elPropSwatches.addEventListener('click', (e) => {
+    const swatch = e.target.closest('.sb-color-swatch');
+    if (!swatch) return;
+    const hex = String(swatch.dataset.color || '').toLowerCase();
+    propColor = propColor && propColor.toLowerCase() === hex ? null : hex;
+    syncPropCardUI();
+  });
+  elPropColorPicker.addEventListener('input', () => {
+    propColor = elPropColorPicker.value || null;
+    syncPropCardUI();
+  });
+  elPropColorPicker.addEventListener('change', () => {
+    propColor = elPropColorPicker.value || null;
+    syncPropCardUI();
+  });
+
+  elPropClearBtn.addEventListener('click', () => onClearProps?.());
+  elPropPoseBtn.addEventListener('click', () => {
+    poseEditorOpen = !poseEditorOpen;
+    refreshContextStrip();
+    onPoseEditorStateChange?.(poseEditorOpen, activeJointKey);
+  });
+  elPropSnapBtn.addEventListener('click', () => onSnapSelectedPropToGround?.());
+  elPropMoveBtn.addEventListener('click', () => {
+    onSetTransformMode?.('translate');
+    refreshContextStrip();
+  });
+  elPropRotBtn.addEventListener('click', () => {
+    onSetTransformMode?.('rotate');
+    refreshContextStrip();
+  });
+  elPropDelBtn.addEventListener('click', () => onRemoveSelectedProp?.());
+
+  elPosePresets.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pose-key]');
+    if (!btn) return;
+    onApplyRobotPosePreset?.(btn.dataset.poseKey);
+    const ctx = getContext?.();
+    syncPoseControls(ctx?.selectedPropPose, ctx?.selectedPropStyle);
+  });
+  elPoseResetBtn.addEventListener('click', () => {
+    onResetRobotPose?.();
+    const ctx = getContext?.();
+    syncPoseControls(ctx?.selectedPropPose, ctx?.selectedPropStyle);
+  });
+  elPoseJointSelect.addEventListener('change', () => {
+    activeJointKey = elPoseJointSelect.value || 'rightShoulder';
+    const ctx = getContext?.();
+    syncPoseControls(ctx?.selectedPropPose, ctx?.selectedPropStyle);
+    onPoseEditorStateChange?.(poseEditorOpen, activeJointKey);
+  });
+  elPoseAxis1.addEventListener('input', () => {
+    const val = Number(elPoseAxis1.value) || 0;
+    const axis = elPoseAxis1.dataset.axis || 'x';
+    elPoseAxisOut1.textContent = `${Math.round(val)}°`;
+    onSetRobotJoint?.(activeJointKey, axis, val);
+  });
+  elPoseAxis2.addEventListener('input', () => {
+    const val = Number(elPoseAxis2.value) || 0;
+    const axis = elPoseAxis2.dataset.axis || 'z';
+    elPoseAxisOut2.textContent = `${Math.round(val)}°`;
+    onSetRobotJoint?.(activeJointKey, axis, val);
+  });
+  elPoseAxis3.addEventListener('input', () => {
+    const val = Number(elPoseAxis3.value) || 0;
+    const axis = elPoseAxis3.dataset.axis || 'y';
+    elPoseAxisOut3.textContent = `${Math.round(val)}°`;
+    onSetRobotJoint?.(activeJointKey, axis, val);
+  });
+
+  elPropCard.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stopPlayback();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+    let ghost = null;
+    const cfg = getPropConfig();
+    const info = PROP_STYLE_OPTIONS.find((item) => item.key === cfg.style) || PROP_STYLE_OPTIONS[0];
+    const traitDesc = formatPropDescriptor(cfg.role, cfg.height, cfg.build);
+    const previewColor = cfg.color || nextAutoColor || PROP_COLOR_PALETTE[0].hex;
+
+    const ensureGhost = (x, y) => {
+      if (!ghost) {
+        ghost = document.createElement('div');
+        ghost.className = 'sb-prop-drag-ghost';
+        ghost.innerHTML = `<span class="sb-prop-drag-icon">${propStyleSvg(cfg.style, {
+          color: previewColor,
+          role: cfg.role,
+          height: cfg.height,
+          build: cfg.build,
+        })}</span><span>松开放置：${info.label} · ${traitDesc}</span>`;
+        document.body.appendChild(ghost);
+      }
+      ghost.style.left = `${x + 14}px`;
+      ghost.style.top = `${y + 14}px`;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      document.body.classList.remove('is-dragging-prop');
+      elPropCard.classList.remove('is-dragging');
+      if (ghost) {
+        ghost.remove();
+        ghost = null;
+      }
+      activeDragCleanup = null;
+    };
+
+    const onMove = (ev) => {
+      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 5) {
+        dragging = true;
+        document.body.classList.add('is-dragging-prop');
+        elPropCard.classList.add('is-dragging');
+      }
+      if (!dragging) return;
+      ensureGhost(ev.clientX, ev.clientY);
+      const overScene = Boolean(onPreviewPropDrag?.(cfg, ev.clientX, ev.clientY));
+      ghost.classList.toggle('is-over-scene', overScene);
+    };
+
+    const onUp = (ev) => {
+      const wasDragging = dragging;
+      cleanup();
+      if (wasDragging) {
+        onDropProp?.(cfg, ev.clientX, ev.clientY);
+      } else {
+        onDropProp?.(cfg, null, null);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+      onCancelPropDrag?.();
+    };
+
+    activeDragCleanup = onCancel;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  });
+
+  elPropCard.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      stopPlayback();
+      onDropProp?.(getPropConfig(), null, null);
+    }
+  });
+
+  toggleBtn.addEventListener('click', () => setCollapsed(!collapsed));
+  elAddBtn.addEventListener('click', addCurrentShot);
+  elPlayBtn.addEventListener('click', togglePlayback);
+  elSyncChk.addEventListener('change', () => {
+    syncLayers = elSyncChk.checked;
+  });
+  elPrevPageBtn.addEventListener('click', () => goToPage(currentPage - 1));
+  elNextPageBtn.addEventListener('click', () => goToPage(currentPage + 1));
+  elExportBtn.addEventListener('click', openStoryboardSheetPreview);
+  elExportJsonBtn.addEventListener('click', exportJson);
+  elImportJsonBtn.addEventListener('click', () => importInput.click());
+  importInput.addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (f) importJsonFile(f);
+    e.target.value = '';
+  });
+  elClearBtn.addEventListener('click', () => {
+    if (!shots.length) return;
+    stopPlayback();
+    shots = [];
+    activeShotId = null;
+    currentPage = 0;
+    saveShots();
+    renderList();
+    onToast?.('已清空当前模型分镜');
+  });
+
+  elExportScopeGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-scope]');
+    if (!btn) return;
+    const nextScope = btn.dataset.scope === 'page' ? 'page' : 'all';
+    if (nextScope === exportScope) return;
+    exportScope = nextScope;
+    renderStoryboardSheetPreview();
+  });
+  elDownloadExportBtn.addEventListener('click', downloadExportPng);
+  elCloseExportBtn.addEventListener('click', closeExportOverlay);
+  elCloseExportTop.addEventListener('click', closeExportOverlay);
+  exportOverlay.addEventListener('click', (e) => {
+    if (e.target === exportOverlay) closeExportOverlay();
+  });
+
+  syncPropCardUI();
+  renderList();
+  refreshContextStrip();
+
+  return {
+    panel,
+    toggleBtn,
+    exportOverlay,
+    pageSize: PAGE_SIZE,
+    get shots() { return shots; },
+    get currentPage() { return currentPage; },
+    get totalPages() { return getTotalPages(); },
+    goToPage,
+    isCollapsed: () => collapsed,
+    isPropCollapsed: () => propCollapsed,
+    setPropCollapsed,
+    isPoseEditorOpen: () => poseEditorOpen,
+    getActiveJointKey: () => activeJointKey,
+    selectPoseJoint(jointKey) {
+      const style = getContext?.()?.selectedPropStyle || activePoseStyle || 'robot';
+      const validJoint = getJointDefsForStyle(style).some((j) => j.key === jointKey)
+        || DOLL_JOINT_DEFS.some((j) => j.key === jointKey)
+        || ROBOT_JOINT_DEFS.some((j) => j.key === jointKey);
+      if (!validJoint) return;
+      activeJointKey = jointKey;
+      poseEditorOpen = true;
+      refreshContextStrip();
+      onPoseEditorStateChange?.(poseEditorOpen, activeJointKey);
+    },
+    isPlaying: () => isPlaying,
+    isExportOpen: () => !exportOverlay.classList.contains('hidden'),
+    closeExportOverlay,
+    setCollapsed,
+    getActiveShotId: () => activeShotId,
+    getActiveShot: () => (activeShotId ? shots.find((s) => s.id === activeShotId) || null : null),
+    getActiveShotLabel: () => {
+      if (!activeShotId) return '';
+      const idx = shots.findIndex((s) => s.id === activeShotId);
+      return idx >= 0 ? `镜${padIndex(idx)}` : '';
+    },
+    clearActiveShot: () => {
+      if (!activeShotId) return;
+      activeShotId = null;
+      syncActiveCardUI();
+    },
+    setActiveShotRoll: (rollDeg, newQuatArray = null, thumbnail = '') => {
+      if (!activeShotId) return null;
+      const idx = shots.findIndex((s) => s.id === activeShotId);
+      if (idx < 0) return null;
+      const shot = shots[idx];
+      if (!shot.camera) return null;
+      const cleanRoll = Math.abs(rollDeg) < 0.05 ? 0 : Math.max(-180, Math.min(180, Math.round(rollDeg)));
+      shot.camera.roll = cleanRoll;
+      if (Array.isArray(newQuatArray) && newQuatArray.length === 4) {
+        shot.camera.quaternion = newQuatArray;
+      }
+      if (thumbnail) {
+        shot.thumbnail = thumbnail;
+      }
+      saveShots();
+
+      const row = elList.querySelector(`[data-shot-id="${shot.id}"]`);
+      if (row) {
+        const metaEl = row.querySelector('.sb-lens-meta');
+        if (metaEl) {
+          const focalVal = Math.round(shot.camera?.focal || 24);
+          const modeVal = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+          const rollText = Math.abs(cleanRoll) >= 1 ? ` · ${cleanRoll > 0 ? '+' : ''}${cleanRoll}°` : '';
+          const frameVal = shot.camera?.sensorFrameLabel || '';
+          metaEl.textContent = `${focalVal}mm · ${modeVal}${rollText}`;
+          metaEl.title = frameVal ? `${focalVal}mm · ${frameVal} · ${modeVal}${rollText}` : metaEl.textContent;
+        }
+        if (thumbnail) {
+          const thumbBtn = row.querySelector('.sb-thumb-btn');
+          if (thumbBtn) {
+            let img = thumbBtn.querySelector('img');
+            if (!img) {
+              img = document.createElement('img');
+              img.alt = `镜${padIndex(idx)} ${shot.shotSize}`;
+              const placeholder = thumbBtn.querySelector('.sb-thumb-placeholder');
+              if (placeholder) placeholder.remove();
+              thumbBtn.prepend(img);
+            }
+            img.src = thumbnail;
+          }
+        }
+      }
+      return shot;
+    },
+    setModelKey(nextKey) {
+      stopPlayback();
+      modelKey = nextKey || 'default';
+      shots = loadShotsForKey(modelKey);
+      activeShotId = null;
+      currentPage = 0;
+      renderList();
+      refreshContextStrip();
+    },
+    addCurrentShot,
+    activateShot,
+    stopPlayback,
+    refreshContextStrip,
+    openStoryboardSheetPreview,
+    dispose() {
+      activeDragCleanup?.();
+      stopPlayback();
+      revokeExportUrl();
+      panel.remove();
+      toggleBtn.remove();
+      importInput.remove();
+      exportOverlay.remove();
+    },
+  };
+}
