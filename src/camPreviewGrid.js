@@ -9,11 +9,12 @@ import { ALL_CAM_PRESETS, CAM_PICKER_GROUPS } from './cameraPresets.js';
 import { qingIconSvg } from './qingicon.js';
 
 const STORAGE_KEY = 'glb_studio_cam_preview_enabled';
+const COLLAPSED_STORAGE_KEY = 'glb_studio_cam_preview_collapsed';
 
 export const DIRECTOR_TARGET_MODES = [
-  { key: 'scene', label: '场景', desc: '全局场景构图', icon: 'scene' },
-  { key: 'object', label: '物体', desc: '锁定选中物体', icon: 'box' },
-  { key: 'character', label: '人物', desc: '锁定选中人物', icon: 'user' },
+  { key: 'scene', label: '场景', icon: 'scene' },
+  { key: 'object', label: '物体', icon: 'box' },
+  { key: 'character', label: '人物', icon: 'user' },
 ];
 
 export const DEFAULT_PREVIEW_SLOTS = [
@@ -40,6 +41,22 @@ export function writeCamPreviewEnabled(enabled) {
   }
 }
 
+export function readCamPreviewCollapsed() {
+  try {
+    return localStorage.getItem(COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeCamPreviewCollapsed(collapsed) {
+  try {
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  } catch {
+    // 忽略存储受限场景
+  }
+}
+
 export function createCameraPreviewGrid(options) {
   const {
     THREE,
@@ -50,21 +67,35 @@ export function createCameraPreviewGrid(options) {
     computePresetPose,
     getSelectedTargetInfo,
     getTargetFramingInfo,
+    listDirectorTargets,
+    onPickTarget,
     onTargetModeChange,
     onSelectPreset,
     onApplyCustomPose,
     onCaptureCurrentPose,
     onLocateSlot,
     onResetView,
+    onSwapChange,
+    getMainCameraState,
+    renderMainSnapshot,
+    renderSwappedFrameNow,
+    updateDepthRangeForCamera,
   } = options;
 
   let enabled = readCamPreviewEnabled();
+  let collapsed = readCamPreviewCollapsed();
+  let swapped = false;
   let activeSlotId = 1;
   let lastSelectedSlotId = 1;
   let lastRefreshTime = 0;
+  let lastMiniMainRefreshTime = 0;
   let roundRobinIndex = 0;
   let pickerTargetSlotId = null;
   let targetMode = 'scene'; // 'scene' | 'object' | 'character'
+  let menuTabMode = 'scene'; // 当前下拉面板展示的标签
+  let targetSearchQuery = '';
+  let targetMenuFocusIdx = -1;
+  let activeFlipCleanup = null;
   const lockedTargets = { object: null, character: null };
   const lockedLabels = { object: '', character: '' };
   const dirtySlotIds = new Set([1, 2, 3, 4]);
@@ -116,105 +147,685 @@ export function createCameraPreviewGrid(options) {
         <span class="cam-preview-title">导演视图</span>
         <button type="button" class="cam-preview-action" data-action="activate" title="将当前选中的机位设为视窗活动机位">设为活动</button>
         <button type="button" class="cam-preview-action" data-action="capture" title="把当前主视窗视角保存到选中机位">取视窗</button>
-        <button type="button" class="cam-preview-target-btn" id="btnCamPreviewTarget" aria-haspopup="listbox" aria-expanded="false" title="选择导演视图的拍摄锁定对象">
+        <button type="button" class="cam-preview-target-btn" id="btnCamPreviewTarget" aria-haspopup="dialog" aria-expanded="false" title="选择导演视图的拍摄锁定对象">
           <span class="cam-preview-target-icon" data-target-icon>${qingIconSvg('scene')}</span>
           <span class="cam-preview-target-label" data-target-label>场景</span>
           <span class="cam-preview-target-chevron">${qingIconSvg('chevron-down-s')}</span>
+        </button>
+        <button type="button" class="cam-preview-action cam-preview-icon-action" id="btnCamPreviewSwap" data-action="swap" aria-pressed="false" title="将四个机位与当前主视窗互换 (X)">
+          <span class="cam-preview-btn-icon">${qingIconSvg('swap')}</span><span>互换</span>
+        </button>
+        <button type="button" class="cam-preview-action cam-preview-icon-action" id="btnCamPreviewCollapse" data-action="collapse" title="将导演视图收起到边缘 (H)">
+          <span class="cam-preview-btn-icon">${qingIconSvg('fold-corner')}</span><span>收起</span>
         </button>
       </div>
       <button type="button" class="cam-preview-action cam-preview-reset" data-action="reset" title="恢复当前选中机位的默认机位与预览图">复位</button>
     </div>
     <div class="cam-preview-lock-bar hidden" id="camPreviewLockBar">
-      <div class="cam-preview-lock-info">
+      <button type="button" class="cam-preview-lock-info" id="btnCamLockListOpen" title="点击搜索并切换锁定对象">
         <span class="cam-preview-lock-icon">${qingIconSvg('lock')}</span>
         <span class="cam-preview-lock-text" id="camPreviewLockText"></span>
-      </div>
+      </button>
       <div class="cam-preview-lock-actions">
         <button type="button" class="cam-preview-lock-mini hidden" id="btnCamLockCurrent" title="切换锁定到当前选中的对象">锁定当前</button>
         <button type="button" class="cam-preview-lock-clear" id="btnCamLockClear" title="解除锁定并恢复场景视图">${qingIconSvg('close')}</button>
       </div>
     </div>
     <div class="cam-preview-grid"></div>
+    <div class="cam-preview-main-slot hidden" id="camPreviewMainSlot">
+      <button type="button" class="cam-preview-main-card" id="btnCamPreviewMainCard" title="点击切回主视窗（再次与四机位互换）">
+        <div class="cam-preview-main-stage">
+          <canvas class="cam-preview-main-canvas" id="camPreviewMainCanvas" width="420" height="236"></canvas>
+          <div class="cam-preview-main-corner">
+            <span class="cam-preview-main-tag">主视窗</span>
+          </div>
+        </div>
+        <div class="cam-preview-footer cam-preview-main-footer" id="camPreviewMainFooter">主视窗</div>
+      </button>
+    </div>
   `;
 
   const gridEl = dock.querySelector('.cam-preview-grid');
+  const mainSlotEl = dock.querySelector('#camPreviewMainSlot');
+  const mainCardEl = dock.querySelector('#btnCamPreviewMainCard');
+  const mainCanvasEl = dock.querySelector('#camPreviewMainCanvas');
+  const mainCanvasCtx = mainCanvasEl ? mainCanvasEl.getContext('2d') : null;
+  const mainFooterEl = dock.querySelector('#camPreviewMainFooter');
   const targetBtn = dock.querySelector('#btnCamPreviewTarget');
+  const swapBtn = dock.querySelector('#btnCamPreviewSwap');
+  const collapseBtn = dock.querySelector('#btnCamPreviewCollapse');
   const targetIconEl = dock.querySelector('[data-target-icon]');
   const targetLabelEl = dock.querySelector('[data-target-label]');
   const lockBarEl = dock.querySelector('#camPreviewLockBar');
+  const lockListOpenBtn = dock.querySelector('#btnCamLockListOpen');
   const lockTextEl = dock.querySelector('#camPreviewLockText');
   const btnLockCurrent = dock.querySelector('#btnCamLockCurrent');
   const btnLockClear = dock.querySelector('#btnCamLockClear');
 
-  // 拍摄对象下拉菜单（场景 / 物体 / 人物）
+  // 收起后的边缘图标按钮
+  const collapsedBtn = document.createElement('button');
+  collapsedBtn.type = 'button';
+  collapsedBtn.id = 'camPreviewCollapsedBtn';
+  collapsedBtn.className = 'cam-preview-collapsed-btn hidden';
+  collapsedBtn.setAttribute('aria-label', '展开导演视图 (H)');
+  collapsedBtn.title = '展开导演视图 (H)';
+  collapsedBtn.innerHTML = `<span class="cam-preview-collapsed-icon">${qingIconSvg('layout-grid')}</span>`;
+  container.appendChild(collapsedBtn);
+
+  // 互换后主视窗位置的 2x2 四机位独立视窗网格容器
+  const mainGridStage = document.createElement('div');
+  mainGridStage.id = 'camMainGridStage';
+  mainGridStage.className = 'cam-main-grid-stage hidden';
+  mainGridStage.setAttribute('aria-label', '四机位主视窗网格');
+  mainGridStage.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  const cellDragScratchPos = new THREE.Vector3();
+  const cellDragScratchTarget = new THREE.Vector3();
+  const cellDragScratchOffset = new THREE.Vector3();
+  const cellDragScratchFwd = new THREE.Vector3();
+  const cellDragScratchRight = new THREE.Vector3();
+  const cellDragScratchUp = new THREE.Vector3();
+  const cellDragScratchWorldUp = new THREE.Vector3(0, 1, 0);
+  const cellDragScratchDelta = new THREE.Vector3();
+  const cellDragScratchLookMat = new THREE.Matrix4();
+  const cellDragScratchQuat = new THREE.Quaternion();
+  const cellDragScratchRollQ = new THREE.Quaternion();
+  const cellDragScratchAxisZ = new THREE.Vector3(0, 0, 1);
+  let activeCellDrag = null;
+
+  function persistSlotInteractivePose(slot, pos, target, fovDeg, rollDeg, focalMm, framing) {
+    const cleanRoll = Math.abs(rollDeg) < 0.05 ? 0 : Math.max(-180, Math.min(180, Math.round(rollDeg)));
+    const safePos = pos.clone();
+    const safeTarget = target.clone();
+    if (safePos.distanceToSquared(safeTarget) < 1e-6) {
+      safePos.z += 1;
+    }
+    cellDragScratchLookMat.lookAt(safePos, safeTarget, cellDragScratchWorldUp);
+    const quat = new THREE.Quaternion().setFromRotationMatrix(cellDragScratchLookMat);
+    if (Math.abs(cleanRoll) > 1e-4) {
+      cellDragScratchRollQ.setFromAxisAngle(cellDragScratchAxisZ, THREE.MathUtils.degToRad(cleanRoll));
+      quat.multiply(cellDragScratchRollQ);
+    }
+    const existing = slot.customPose;
+    const resolvedFocal = Number.isFinite(focalMm) && focalMm > 0
+      ? focalMm
+      : (existing?.focal ?? Math.round((36 / (2 * Math.tan(THREE.MathUtils.degToRad(fovDeg) / 2) * (16 / 9))) * 10) / 10);
+    const poseObj = {
+      position: safePos,
+      target: safeTarget,
+      quaternion: quat,
+      fov: fovDeg,
+      focal: resolvedFocal,
+      roll: cleanRoll,
+      camMode: 'orbit',
+      perspProjId: existing?.perspProjId || 'none',
+      perspProjName: existing?.perspProjName || '',
+      perspFovOverride: Number.isFinite(existing?.perspFovOverride) ? existing.perspFovOverride : null,
+    };
+    if (targetMode !== 'scene' && framing?.valid && framing.bounds) {
+      framing.bounds.getCenter(tmpCenter);
+      poseObj.relPosOffset = safePos.clone().sub(tmpCenter);
+      poseObj.relTargetOffset = safeTarget.clone().sub(tmpCenter);
+    }
+    slot.customPose = poseObj;
+    slot.roll = cleanRoll;
+    const perspSuffix = poseObj.perspProjId && poseObj.perspProjId !== 'none' && poseObj.perspProjName
+      ? ` · ${poseObj.perspProjName}`
+      : '';
+    slot.label = resolvedFocal ? `自定义(${Math.round(resolvedFocal)}mm)${perspSuffix}` : `自定义${perspSuffix}`;
+    markDirty(slot.id);
+    if (slot.sidePresetLabelEl) {
+      slot.sidePresetLabelEl.textContent = slot.label;
+    }
+    if (slot.sideCamNameEl) {
+      const rDeg = Math.round(cleanRoll);
+      const rollSuffix = Math.abs(rDeg) >= 1 ? ` · ${rDeg > 0 ? '+' : ''}${rDeg}°` : '';
+      slot.sideCamNameEl.textContent = `视窗·${Math.round(resolvedFocal || 24)}mm${rollSuffix}${perspSuffix}`;
+    }
+    if (slot.labelEl) {
+      slot.labelEl.textContent = `机位${slot.id} ${slot.label}`;
+    }
+    const mc = mainGridCells[slot.id - 1];
+    if (mc?.nameEl) {
+      mc.nameEl.textContent = `机位${slot.id} ${slot.label}`;
+    }
+  }
+
+  function resolveCellCurrentPose(slot, cellEl) {
+    const stateInfo = getSceneState?.();
+    const fovBase = stateInfo?.fov ?? 53;
+    const r = cellEl.getBoundingClientRect();
+    const aspect = r.width > 4 && r.height > 4 ? r.width / r.height : 16 / 9;
+    const activeFov = slot.customPose ? slot.customPose.fov : fovBase;
+    const framing = resolveActiveFraming();
+    if (!framing.valid || !framing.bounds || framing.bounds.isEmpty()) return null;
+    const pose = computeSlotPose(slot, aspect, activeFov);
+    if (!pose) return null;
+    const mainFocal = getMainCameraState?.()?.focal;
+    const focalMm = slot.customPose?.focal ?? (Number.isFinite(mainFocal) ? mainFocal : undefined);
+    return {
+      position: pose.position.clone(),
+      target: pose.target.clone(),
+      fov: activeFov,
+      roll: pose.roll ?? slot.roll ?? 0,
+      focal: focalMm,
+      framing,
+      modelBounds: stateInfo?.modelBounds || framing.bounds,
+    };
+  }
+
+  const mainGridCells = [];
+  slots.forEach((slot) => {
+    const cell = document.createElement('div');
+    cell.setAttribute('role', 'button');
+    cell.tabIndex = 0;
+    cell.className = 'cam-main-cell';
+    cell.dataset.slotId = String(slot.id);
+    cell.title = `机位${slot.id} · 左键旋转 · 右键/Shift平移 · 滚轮缩放 · 双击切回主视窗`;
+
+    const empty = document.createElement('div');
+    empty.className = 'cam-main-cell-empty hidden';
+    empty.innerHTML = '<span class="cam-preview-cube" aria-hidden="true"></span><span class="cam-main-cell-empty-txt"></span>';
+
+    const labelBar = document.createElement('div');
+    labelBar.className = 'cam-main-cell-label';
+    const liveBadge = document.createElement('span');
+    liveBadge.className = 'cam-main-cell-live';
+    liveBadge.textContent = 'LIVE';
+    const nameTxt = document.createElement('span');
+    nameTxt.className = 'cam-main-cell-name';
+    nameTxt.textContent = `机位${slot.id} ${slot.label}`;
+    labelBar.append(liveBadge, nameTxt);
+
+    const numCorner = document.createElement('span');
+    numCorner.className = 'cam-main-cell-num';
+    numCorner.textContent = String(slot.id);
+
+    cell.append(empty, labelBar, numCorner);
+    mainGridStage.appendChild(cell);
+
+    cell.addEventListener('pointerdown', (e) => {
+      if (!swapped || !slot.enabled) return;
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      const cur = resolveCellCurrentPose(slot, cell);
+      if (!cur) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const isPan = e.button === 1 || e.button === 2 || e.shiftKey;
+      activeCellDrag = {
+        slot,
+        cellEl: cell,
+        pointerId: e.pointerId,
+        button: e.button,
+        isPan,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        moved: false,
+        posePos: cur.position,
+        poseTarget: cur.target,
+        fov: cur.fov,
+        roll: cur.roll,
+        focal: cur.focal,
+        framing: cur.framing,
+      };
+      cell.classList.add('is-dragging');
+      try { cell.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    cell.addEventListener('pointermove', (e) => {
+      if (!activeCellDrag || activeCellDrag.pointerId !== e.pointerId || activeCellDrag.slot !== slot) return;
+      const d = activeCellDrag;
+      const dx = e.clientX - d.lastX;
+      const dy = e.clientY - d.lastY;
+      d.lastX = e.clientX;
+      d.lastY = e.clientY;
+      if (!d.moved && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 4) {
+        d.moved = true;
+        if (activeSlotId !== slot.id) {
+          activeSlotId = slot.id;
+          lastSelectedSlotId = slot.id;
+          syncActiveUI();
+        }
+      }
+      if (!d.moved || (dx === 0 && dy === 0)) return;
+
+      const isPanNow = d.isPan || (d.button === 0 && e.shiftKey);
+      if (isPanNow) {
+        cellDragScratchFwd.copy(d.poseTarget).sub(d.posePos);
+        const dist = Math.max(cellDragScratchFwd.length(), 0.05);
+        cellDragScratchFwd.divideScalar(dist);
+        cellDragScratchRight.crossVectors(cellDragScratchFwd, cellDragScratchWorldUp);
+        if (cellDragScratchRight.lengthSq() < 1e-6) {
+          cellDragScratchRight.set(1, 0, 0);
+        } else {
+          cellDragScratchRight.normalize();
+        }
+        cellDragScratchUp.crossVectors(cellDragScratchRight, cellDragScratchFwd).normalize();
+        if (Math.abs(d.roll) > 0.05) {
+          cellDragScratchQuat.setFromAxisAngle(cellDragScratchFwd, THREE.MathUtils.degToRad(d.roll));
+          cellDragScratchRight.applyQuaternion(cellDragScratchQuat);
+          cellDragScratchUp.applyQuaternion(cellDragScratchQuat);
+        }
+        const rect = cell.getBoundingClientRect();
+        const vh = 2 * dist * Math.tan(THREE.MathUtils.degToRad(d.fov) / 2);
+        const k = vh / Math.max(80, rect.height);
+        cellDragScratchDelta.copy(cellDragScratchRight).multiplyScalar(-dx * k)
+          .addScaledVector(cellDragScratchUp, dy * k);
+        d.posePos.add(cellDragScratchDelta);
+        d.poseTarget.add(cellDragScratchDelta);
+      } else {
+        cellDragScratchOffset.copy(d.posePos).sub(d.poseTarget);
+        const dist = Math.max(cellDragScratchOffset.length(), 0.05);
+        let theta = Math.atan2(cellDragScratchOffset.x, cellDragScratchOffset.z);
+        let phi = Math.acos(THREE.MathUtils.clamp(cellDragScratchOffset.y / dist, -1, 1));
+        theta -= dx * 0.0075;
+        phi = THREE.MathUtils.clamp(phi - dy * 0.0075, 0.025, Math.PI - 0.025);
+        const sinPhi = Math.sin(phi);
+        cellDragScratchOffset.set(
+          dist * sinPhi * Math.sin(theta),
+          dist * Math.cos(phi),
+          dist * sinPhi * Math.cos(theta)
+        );
+        d.posePos.copy(d.poseTarget).add(cellDragScratchOffset);
+      }
+
+      persistSlotInteractivePose(slot, d.posePos, d.poseTarget, d.fov, d.roll, d.focal, d.framing);
+    });
+
+    const finishCellDrag = (e) => {
+      if (!activeCellDrag || activeCellDrag.pointerId !== e.pointerId || activeCellDrag.slot !== slot) return;
+      const d = activeCellDrag;
+      activeCellDrag = null;
+      cell.classList.remove('is-dragging');
+      try { cell.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (d.moved) {
+        syncActiveUI();
+      } else if (d.button === 0) {
+        // 单击仅选中当前机位作为活动槽位，不覆盖主视窗缩略画面
+        activeSlotId = slot.id;
+        lastSelectedSlotId = slot.id;
+        syncActiveUI();
+      }
+    };
+    cell.addEventListener('pointerup', finishCellDrag);
+    cell.addEventListener('pointercancel', finishCellDrag);
+
+    cell.addEventListener('wheel', (e) => {
+      if (!swapped || !slot.enabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const cur = resolveCellCurrentPose(slot, cell);
+      if (!cur) return;
+      const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? Math.max(240, window.innerHeight * 0.5) : 1;
+      const rawDelta = e.deltaY * scale;
+      if (!rawDelta || !Number.isFinite(rawDelta)) return;
+      const unit = THREE.MathUtils.clamp(Math.abs(rawDelta) / 100, 0.2, 4);
+      const sign = Math.sign(rawDelta);
+
+      cellDragScratchPos.copy(cur.position);
+      cellDragScratchTarget.copy(cur.target);
+      cellDragScratchOffset.copy(cellDragScratchPos).sub(cellDragScratchTarget);
+      const dist = Math.max(cellDragScratchOffset.length(), 1e-4);
+      cellDragScratchOffset.divideScalar(dist);
+      const refBounds = cur.framing?.bounds || cur.modelBounds;
+      const refSize = refBounds && !refBounds.isEmpty()
+        ? Math.max(0.5, refBounds.getSize(new THREE.Vector3()).length())
+        : 2;
+      const step = Math.max(0.06, dist * 0.1) * unit;
+      const nextDist = THREE.MathUtils.clamp(dist + sign * step, Math.max(0.12, refSize * 0.01), 1000);
+      cellDragScratchPos.copy(cellDragScratchTarget).addScaledVector(cellDragScratchOffset, nextDist);
+
+      activeSlotId = slot.id;
+      lastSelectedSlotId = slot.id;
+      persistSlotInteractivePose(slot, cellDragScratchPos, cellDragScratchTarget, cur.fov, cur.roll, cur.focal, cur.framing);
+      syncActiveUI();
+    }, { passive: false });
+
+    cell.addEventListener('dblclick', (e) => {
+      if (!swapped || !slot.enabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      activateSlot(slot.id, true);
+      if (swapped) setSwapped(false, { animate: true, announce: true });
+    });
+
+    cell.addEventListener('keydown', (e) => {
+      if (!swapped || !slot.enabled) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        activeSlotId = slot.id;
+        lastSelectedSlotId = slot.id;
+        syncActiveUI();
+      }
+    });
+
+    mainGridCells.push({
+      slot,
+      el: cell,
+      emptyEl: empty,
+      emptyTxtEl: empty.querySelector('.cam-main-cell-empty-txt'),
+      nameEl: nameTxt,
+    });
+  });
+  container.appendChild(mainGridStage);
+
+  function syncMainGridStageBounds() {
+    const isClean = document.body.classList.contains('clean-preview');
+    const leftOpen = !isClean && !document.body.classList.contains('panel-hidden');
+    const rightOpen = !isClean && !document.body.classList.contains('storyboard-hidden');
+    const leftEl = document.getElementById('panel');
+    const rightEl = document.getElementById('storyboardPanel');
+    const topEl = document.getElementById('topbar');
+    const leftInset = leftOpen ? (leftEl?.offsetWidth || 296) : 0;
+    const rightInset = rightOpen ? (rightEl?.offsetWidth || 320) : 0;
+    const topInset = isClean ? 0 : (topEl?.offsetHeight || 46);
+    mainGridStage.style.left = `${leftInset}px`;
+    mainGridStage.style.right = `${rightInset}px`;
+    mainGridStage.style.top = `${topInset}px`;
+    mainGridStage.style.bottom = '0px';
+  }
+
+  let _layoutClassKey = '';
+  const layoutObserver = new MutationObserver(() => {
+    const nextKey = `${document.body.classList.contains('panel-hidden')}|${document.body.classList.contains('storyboard-hidden')}|${document.body.classList.contains('clean-preview')}`;
+    if (nextKey !== _layoutClassKey) {
+      _layoutClassKey = nextKey;
+      syncMainGridStageBounds();
+    }
+  });
+  layoutObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  const handleStageResize = () => {
+    syncMainGridStageBounds();
+    if (!targetMenu.classList.contains('hidden')) positionTargetMenu();
+  };
+  window.addEventListener('resize', handleStageResize);
+  syncMainGridStageBounds();
+
+  // 拍摄对象精简下拉面板（顶部模式切换 + 搜索过滤 + 紧凑对象列表）
   const targetMenu = document.createElement('div');
   targetMenu.id = 'camPreviewTargetMenu';
   targetMenu.className = 'cam-preview-target-menu hidden';
-  targetMenu.setAttribute('role', 'listbox');
-  targetMenu.setAttribute('aria-label', '选择拍摄对象');
+  targetMenu.setAttribute('role', 'dialog');
+  targetMenu.setAttribute('aria-label', '选择并锁定拍摄对象');
+  targetMenu.innerHTML = `
+    <div class="cptm-tabs" role="tablist" aria-label="拍摄对象类型"></div>
+    <div class="cptm-search-wrap hidden" id="cptmSearchWrap">
+      <span class="cptm-search-icon">${qingIconSvg('search')}</span>
+      <input type="text" class="cptm-search-input" id="cptmSearchInput" placeholder="搜索名称…" autocomplete="off" spellcheck="false" />
+      <button type="button" class="cptm-search-clear hidden" id="cptmSearchClear" title="清空搜索" aria-label="清空搜索">${qingIconSvg('close')}</button>
+    </div>
+    <div class="cptm-meta hidden" id="cptmMeta">
+      <span id="cptmMetaCount">0 项</span>
+      <button type="button" class="cptm-meta-action hidden" id="cptmLockCurrentBtn">锁定视窗选中</button>
+    </div>
+    <div class="cptm-list hidden" id="cptmList" role="listbox"></div>
+    <div class="cptm-scene-note" id="cptmSceneNote">全局场景构图 · 切换物体或人物可搜索锁定</div>
+  `;
+
+  const tabsEl = targetMenu.querySelector('.cptm-tabs');
+  const searchWrapEl = targetMenu.querySelector('#cptmSearchWrap');
+  const searchInputEl = targetMenu.querySelector('#cptmSearchInput');
+  const searchClearEl = targetMenu.querySelector('#cptmSearchClear');
+  const metaEl = targetMenu.querySelector('#cptmMeta');
+  const metaCountEl = targetMenu.querySelector('#cptmMetaCount');
+  const metaLockCurrentBtn = targetMenu.querySelector('#cptmLockCurrentBtn');
+  const listEl = targetMenu.querySelector('#cptmList');
+  const sceneNoteEl = targetMenu.querySelector('#cptmSceneNote');
 
   DIRECTOR_TARGET_MODES.forEach((item) => {
-    const opt = document.createElement('button');
-    opt.type = 'button';
-    opt.className = 'cam-preview-target-opt';
-    opt.dataset.targetMode = item.key;
-    opt.setAttribute('role', 'option');
-    opt.setAttribute('aria-selected', String(item.key === targetMode));
-    opt.innerHTML = `
-      <span class="cam-preview-target-opt-icon">${qingIconSvg(item.icon)}</span>
-      <span class="cam-preview-target-opt-body">
-        <span class="cam-preview-target-opt-title">${item.label}</span>
-        <span class="cam-preview-target-opt-desc">${item.desc}</span>
-      </span>
-      <span class="cam-preview-target-opt-check">${qingIconSvg('check')}</span>
-    `;
-    opt.addEventListener('click', () => {
-      closeTargetMenu();
-      setTargetMode(item.key, { announce: true });
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = 'cptm-tab';
+    tab.dataset.targetMode = item.key;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(item.key === targetMode));
+    tab.innerHTML = `<span class="cptm-tab-icon">${qingIconSvg(item.icon)}</span><span>${item.label}</span>`;
+    tab.addEventListener('click', () => {
+      if (item.key === 'scene') {
+        menuTabMode = 'scene';
+        targetSearchQuery = '';
+        if (searchInputEl) searchInputEl.value = '';
+        closeTargetMenu();
+        setTargetMode('scene', { announce: true });
+        return;
+      }
+      menuTabMode = item.key;
+      targetMenuFocusIdx = -1;
+      targetSearchQuery = '';
+      if (searchInputEl) searchInputEl.value = '';
+      setTargetMode(item.key, { announce: false });
+      renderTargetMenuContent({ focusSearch: true });
     });
-    targetMenu.appendChild(opt);
+    tabsEl.appendChild(tab);
   });
   container.appendChild(targetMenu);
 
-  function closeTargetMenu() {
-    targetMenu.classList.add('hidden');
-    targetBtn?.setAttribute('aria-expanded', 'false');
-  }
+  let currentFilteredItems = [];
 
-  function openTargetMenu() {
-    if (!targetBtn) return;
-    const isOpen = !targetMenu.classList.contains('hidden');
-    if (isOpen) {
-      closeTargetMenu();
-      return;
-    }
-    targetMenu.querySelectorAll('.cam-preview-target-opt').forEach((btn) => {
-      const on = btn.dataset.targetMode === targetMode;
-      btn.classList.toggle('on', on);
-      btn.setAttribute('aria-selected', String(on));
-    });
-    targetMenu.classList.remove('hidden');
-    targetBtn.setAttribute('aria-expanded', 'true');
-
+  function positionTargetMenu() {
+    if (!targetBtn || targetMenu.classList.contains('hidden')) return;
     const rect = targetBtn.getBoundingClientRect();
-    const menuW = targetMenu.offsetWidth || 168;
-    const menuH = targetMenu.offsetHeight || 132;
+    const menuW = targetMenu.offsetWidth || 248;
     let left = rect.left;
     if (left + menuW > window.innerWidth - 8) {
       left = Math.max(8, window.innerWidth - menuW - 8);
     }
-    // 导演视图在右下角，默认向上弹出菜单以免超出视口底部
-    let top = rect.top - menuH - 6;
-    if (top < 52) {
-      top = Math.min(window.innerHeight - menuH - 8, rect.bottom + 6);
-    }
     targetMenu.style.left = `${left}px`;
-    targetMenu.style.top = `${top}px`;
+    const spaceAbove = rect.top - 52;
+    const menuH = targetMenu.offsetHeight || 180;
+    if (spaceAbove >= Math.min(menuH, 160) || rect.bottom + menuH > window.innerHeight - 8) {
+      targetMenu.style.top = 'auto';
+      targetMenu.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 6)}px`;
+    } else {
+      targetMenu.style.bottom = 'auto';
+      targetMenu.style.top = `${Math.min(window.innerHeight - menuH - 8, rect.bottom + 6)}px`;
+    }
+  }
+
+  function syncMenuFocusHighlight() {
+    if (!listEl) return;
+    const rows = listEl.querySelectorAll('.cptm-item');
+    rows.forEach((row, idx) => {
+      const focused = idx === targetMenuFocusIdx;
+      row.classList.toggle('is-focused', focused);
+      if (focused) row.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function renderTargetMenuContent({ focusSearch = false } = {}) {
+    tabsEl.querySelectorAll('.cptm-tab').forEach((tab) => {
+      const on = tab.dataset.targetMode === menuTabMode;
+      tab.classList.toggle('on', on);
+      tab.setAttribute('aria-selected', String(on));
+    });
+
+    if (menuTabMode === 'scene') {
+      searchWrapEl?.classList.add('hidden');
+      metaEl?.classList.add('hidden');
+      listEl?.classList.add('hidden');
+      sceneNoteEl?.classList.remove('hidden');
+      currentFilteredItems = [];
+      positionTargetMenu();
+      return;
+    }
+
+    sceneNoteEl?.classList.add('hidden');
+    searchWrapEl?.classList.remove('hidden');
+    metaEl?.classList.remove('hidden');
+    listEl?.classList.remove('hidden');
+
+    if (searchInputEl) {
+      searchInputEl.placeholder = menuTabMode === 'character' ? '搜索人物名称…' : '搜索物体名称或分类…';
+    }
+    const q = targetSearchQuery.trim().toLowerCase();
+    searchClearEl?.classList.toggle('hidden', !targetSearchQuery.length);
+
+    const allItems = listDirectorTargets?.(menuTabMode) || [];
+    const filtered = q
+      ? allItems.filter((item) => {
+          const hay = `${item.label || ''} ${item.rawName || ''} ${item.category || ''}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : allItems;
+    currentFilteredItems = filtered;
+
+    if (metaCountEl) {
+      metaCountEl.textContent = q ? `${filtered.length} / ${allItems.length} 项` : `${allItems.length} 项`;
+    }
+
+    const sel = getSelectedTargetInfo?.();
+    const canLockSel = Boolean(
+      sel && sel.object && sel.kind === menuTabMode && sel.object !== lockedTargets[menuTabMode]
+    );
+    metaLockCurrentBtn?.classList.toggle('hidden', !canLockSel);
+
+    listEl.innerHTML = '';
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'cptm-empty';
+      empty.textContent = allItems.length
+        ? '未找到匹配对象'
+        : (menuTabMode === 'character' ? '当前场景暂无可选人物' : '当前场景暂无可选物体');
+      listEl.appendChild(empty);
+      targetMenuFocusIdx = -1;
+      positionTargetMenu();
+      return;
+    }
+
+    const lockedObj = lockedTargets[menuTabMode];
+    filtered.forEach((item, idx) => {
+      const isLockedItem = Boolean(lockedObj && item.object === lockedObj);
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'cptm-item' + (isLockedItem ? ' on' : '') + (idx === targetMenuFocusIdx ? ' is-focused' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(isLockedItem));
+      row.title = item.category ? `${item.label} · ${item.category}` : item.label;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'cptm-item-name';
+      nameSpan.textContent = item.label || '(未命名)';
+      row.appendChild(nameSpan);
+
+      if (item.category) {
+        const catSpan = document.createElement('span');
+        catSpan.className = 'cptm-item-cat';
+        catSpan.textContent = item.category;
+        row.appendChild(catSpan);
+      }
+
+      if (isLockedItem) {
+        const chk = document.createElement('span');
+        chk.className = 'cptm-item-check';
+        chk.innerHTML = qingIconSvg('check');
+        row.appendChild(chk);
+      }
+
+      row.addEventListener('click', () => {
+        lockTargetObject(menuTabMode, item.object, item.label, { announce: true, selectInViewport: true });
+        closeTargetMenu();
+      });
+      listEl.appendChild(row);
+    });
+
+    positionTargetMenu();
+    if (focusSearch && searchInputEl) {
+      requestAnimationFrame(() => searchInputEl.focus());
+    }
+  }
+
+  searchInputEl?.addEventListener('input', () => {
+    targetSearchQuery = searchInputEl.value;
+    targetMenuFocusIdx = -1;
+    renderTargetMenuContent();
+  });
+
+  searchInputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      if (targetSearchQuery) {
+        targetSearchQuery = '';
+        searchInputEl.value = '';
+        targetMenuFocusIdx = -1;
+        renderTargetMenuContent();
+      } else {
+        closeTargetMenu();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!currentFilteredItems.length) return;
+      targetMenuFocusIdx = (targetMenuFocusIdx + 1) % currentFilteredItems.length;
+      syncMenuFocusHighlight();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!currentFilteredItems.length) return;
+      targetMenuFocusIdx = targetMenuFocusIdx <= 0 ? currentFilteredItems.length - 1 : targetMenuFocusIdx - 1;
+      syncMenuFocusHighlight();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const pick = currentFilteredItems[targetMenuFocusIdx >= 0 ? targetMenuFocusIdx : 0];
+      if (pick) {
+        lockTargetObject(menuTabMode, pick.object, pick.label, { announce: true, selectInViewport: true });
+        closeTargetMenu();
+      }
+    }
+  });
+
+  searchClearEl?.addEventListener('click', () => {
+    targetSearchQuery = '';
+    if (searchInputEl) {
+      searchInputEl.value = '';
+      searchInputEl.focus();
+    }
+    targetMenuFocusIdx = -1;
+    renderTargetMenuContent();
+  });
+
+  metaLockCurrentBtn?.addEventListener('click', () => {
+    if (menuTabMode === 'scene') return;
+    lockCurrentSelection(menuTabMode, { announce: true });
+    closeTargetMenu();
+  });
+
+  function closeTargetMenu() {
+    targetMenu.classList.add('hidden');
+    targetBtn?.setAttribute('aria-expanded', 'false');
+    targetMenuFocusIdx = -1;
+  }
+
+  function openTargetMenu(preferredMode = targetMode) {
+    if (!targetBtn) return;
+    const isOpen = !targetMenu.classList.contains('hidden');
+    if (isOpen && preferredMode === menuTabMode) {
+      closeTargetMenu();
+      return;
+    }
+    menuTabMode = preferredMode === 'object' || preferredMode === 'character' ? preferredMode : 'scene';
+    targetSearchQuery = '';
+    targetMenuFocusIdx = -1;
+    if (searchInputEl) searchInputEl.value = '';
+    targetMenu.classList.remove('hidden');
+    targetBtn.setAttribute('aria-expanded', 'true');
+    renderTargetMenuContent({ focusSearch: menuTabMode !== 'scene' });
   }
 
   targetBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openTargetMenu();
+    openTargetMenu(targetMode);
+  });
+
+  lockListOpenBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (targetMode === 'scene') return;
+    openTargetMenu(targetMode);
   });
 
   btnLockCurrent?.addEventListener('click', () => {
@@ -226,10 +837,19 @@ export function createCameraPreviewGrid(options) {
     setTargetMode('scene', { announce: true });
   });
 
+  collapsedBtn.addEventListener('click', () => {
+    setCollapsed(false, { persist: true });
+  });
+
+  mainCardEl?.addEventListener('click', () => {
+    if (swapped) setSwapped(false, { animate: true, announce: true });
+  });
+
   document.addEventListener('pointerdown', (e) => {
     if (targetMenu.classList.contains('hidden')) return;
     if (targetMenu.contains(e.target)) return;
     if (targetBtn?.contains(e.target)) return;
+    if (lockListOpenBtn?.contains(e.target)) return;
     closeTargetMenu();
   });
 
@@ -672,10 +1292,11 @@ export function createCameraPreviewGrid(options) {
           : `未锁定${meta.label}，请在视窗点击选中（点击切换）`;
     }
 
-    targetMenu.querySelectorAll('.cam-preview-target-opt').forEach((btn) => {
-      const on = btn.dataset.targetMode === targetMode;
-      btn.classList.toggle('on', on);
-      btn.setAttribute('aria-selected', String(on));
+    // 更新旧逻辑中已替换的标签页选中状态（保留兼容）
+    tabsEl.querySelectorAll('.cptm-tab').forEach((tab) => {
+      const on = tab.dataset.targetMode === menuTabMode;
+      tab.classList.toggle('on', on);
+      tab.setAttribute('aria-selected', String(on));
     });
 
     if (lockBarEl) {
@@ -692,7 +1313,7 @@ export function createCameraPreviewGrid(options) {
             strong.textContent = framing.label;
             lockTextEl.append(prefix, strong);
           } else {
-            lockTextEl.textContent = `未锁定${meta.label}，请在视窗点击选中`;
+            lockTextEl.textContent = `未锁定${meta.label}，点此搜索选择`;
           }
         }
         const sel = getSelectedTargetInfo?.() || null;
@@ -707,6 +1328,45 @@ export function createCameraPreviewGrid(options) {
         }
       }
     }
+
+    syncCollapsedBtnUI();
+    if (!targetMenu.classList.contains('hidden')) {
+      renderTargetMenuContent();
+    }
+  }
+
+  function lockTargetObject(mode, obj, label = '', { announce = false, selectInViewport = false } = {}) {
+    if ((mode !== 'object' && mode !== 'character') || !obj) return false;
+    const info = getTargetFramingInfo?.(mode, obj);
+    if (!info || !info.valid) {
+      if (announce) {
+        onTargetModeChange?.({
+          mode,
+          locked: false,
+          label: '',
+          message: '该对象当前不可见或已移除，无法锁定',
+        });
+      }
+      return false;
+    }
+    const resolvedLabel = info.label || label || (mode === 'character' ? '人物' : '物体');
+    lockedTargets[mode] = obj;
+    lockedLabels[mode] = resolvedLabel;
+    targetMode = mode;
+    if (selectInViewport) {
+      onPickTarget?.(mode, obj, resolvedLabel);
+    }
+    syncActiveUI();
+    markDirty();
+    if (announce) {
+      onTargetModeChange?.({
+        mode,
+        locked: true,
+        label: resolvedLabel,
+        message: `导演视图已锁定${mode === 'character' ? '人物' : '物体'}：${resolvedLabel}`,
+      });
+    }
+    return true;
   }
 
   function lockCurrentSelection(mode = targetMode, { announce = false } = {}) {
@@ -724,22 +1384,7 @@ export function createCameraPreviewGrid(options) {
       syncTargetUI();
       return false;
     }
-    lockedTargets[mode] = sel.object;
-    lockedLabels[mode] = sel.label || (mode === 'character' ? '人物' : '物体');
-    if (targetMode !== mode) {
-      targetMode = mode;
-    }
-    syncActiveUI();
-    markDirty();
-    if (announce) {
-      onTargetModeChange?.({
-        mode,
-        locked: true,
-        label: lockedLabels[mode],
-        message: `导演视图已锁定${mode === 'character' ? '人物' : '物体'}：${lockedLabels[mode]}`,
-      });
-    }
-    return true;
+    return lockTargetObject(mode, sel.object, sel.label, { announce, selectInViewport: false });
   }
 
   function setTargetMode(nextMode, { announce = false } = {}) {
@@ -865,8 +1510,11 @@ export function createCameraPreviewGrid(options) {
     slots.forEach((slot) => {
       const isActive = slot.id === activeSlotId && slot.enabled;
       const custom = slot.customPose;
+      const perspSuffix = custom?.perspProjId && custom.perspProjId !== 'none' && custom.perspProjName
+        ? ` · ${custom.perspProjName}`
+        : '';
       const displayLabel = custom
-        ? (custom.focal ? `自定义(${Math.round(custom.focal)}mm)` : '自定义')
+        ? (custom.focal ? `自定义(${Math.round(custom.focal)}mm)${perspSuffix}` : `自定义${perspSuffix}`)
         : (ALL_CAM_PRESETS[slot.camKey]?.label || slot.label);
       const labelText = `机位${slot.id} ${displayLabel}`;
 
@@ -886,6 +1534,26 @@ export function createCameraPreviewGrid(options) {
         slot.emptyTextEl.textContent = '';
       }
 
+      // 同步互换后主视窗四宫格单元格
+      const mainCell = mainGridCells[slot.id - 1];
+      if (mainCell) {
+        mainCell.el.classList.toggle('is-active', isActive);
+        mainCell.el.classList.toggle('is-disabled', !slot.enabled);
+        mainCell.nameEl.textContent = labelText;
+        mainCell.el.title = slot.enabled
+          ? `${labelText} · 左键旋转 · 右键/Shift平移 · 滚轮缩放 · 双击切回主视窗`
+          : `${labelText}（已禁用）`;
+        if (!slot.enabled) {
+          mainCell.emptyEl.classList.remove('hidden');
+          if (mainCell.emptyTxtEl) mainCell.emptyTxtEl.textContent = '已禁用';
+        } else if (isPending) {
+          mainCell.emptyEl.classList.remove('hidden');
+          if (mainCell.emptyTxtEl) mainCell.emptyTxtEl.textContent = pendingMsg;
+        } else {
+          mainCell.emptyEl.classList.add('hidden');
+        }
+      }
+
       // 同步左侧边栏机位卡片
       if (slot.sideCardEl) {
         slot.sideCardEl.classList.toggle('is-active', isActive);
@@ -901,6 +1569,300 @@ export function createCameraPreviewGrid(options) {
         }
       }
     });
+    syncMainPreviewFooter();
+  }
+
+  function syncMainPreviewFooter() {
+    if (!mainFooterEl) return;
+    const camState = getMainCameraState?.();
+    if (camState && Number.isFinite(camState.focal)) {
+      const suffix = camState.label ? ` · ${camState.label}` : ` · ${Math.round(camState.focal)}mm`;
+      mainFooterEl.textContent = `主视窗${suffix}`;
+    } else {
+      mainFooterEl.textContent = '主视窗';
+    }
+  }
+
+  function syncCollapsedBtnUI() {
+    const isLocked = targetMode !== 'scene' && resolveActiveFraming().valid;
+    collapsedBtn.classList.toggle('is-accent', swapped || isLocked);
+    if (swapped) {
+      collapsedBtn.title = '展开导演视图（当前已与主视窗互换） (H)';
+    } else if (isLocked) {
+      collapsedBtn.title = `展开导演视图（已锁定：${lockedLabels[targetMode] || ''}） (H)`;
+    } else {
+      collapsedBtn.title = '展开导演视图 (H)';
+    }
+  }
+
+  function syncDockVisibility() {
+    dock.classList.toggle('hidden', !enabled);
+    dock.classList.toggle('is-collapsed', enabled && collapsed);
+    dock.setAttribute('aria-hidden', String(!enabled || collapsed));
+    collapsedBtn.classList.toggle('hidden', !enabled);
+    collapsedBtn.classList.toggle('is-visible', enabled && collapsed);
+    collapsedBtn.setAttribute('aria-hidden', String(!enabled || !collapsed));
+    syncCollapsedBtnUI();
+  }
+
+  function setCollapsed(nextCollapsed, { persist = true } = {}) {
+    collapsed = Boolean(nextCollapsed);
+    if (persist) writeCamPreviewCollapsed(collapsed);
+    if (collapsed) {
+      closeTargetMenu();
+      closePopover();
+    }
+    syncDockVisibility();
+    if (!collapsed && enabled) {
+      markDirty();
+      lastMiniMainRefreshTime = 0;
+    }
+  }
+
+  function createSnapshotCanvas(srcCanvas, sx, sy, sw, sh, dstW, dstH) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(16, Math.round(dstW));
+    c.height = Math.max(16, Math.round(dstH));
+    const ctx = c.getContext('2d');
+    if (ctx && srcCanvas && sw > 0 && sh > 0) {
+      try {
+        ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, c.width, c.height);
+      } catch {
+        ctx.fillStyle = '#242426';
+        ctx.fillRect(0, 0, c.width, c.height);
+      }
+    }
+    return c;
+  }
+
+  function runSwapFlipAnimation(goingToSwapped, firstMainRect, firstSlotRects, mainSnap, slotSnaps) {
+    if (activeFlipCleanup) {
+      activeFlipCleanup();
+      activeFlipCleanup = null;
+    }
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion) return;
+
+    const mainStageEl = dock.querySelector('.cam-preview-main-stage');
+    const lastMainRect = goingToSwapped
+      ? (mainStageEl?.getBoundingClientRect() || mainSlotEl?.getBoundingClientRect() || firstMainRect)
+      : getMainViewportRect();
+    const lastSlotRects = goingToSwapped
+      ? mainGridCells.map((c) => c.el.getBoundingClientRect())
+      : slots.map((s) => s.cardEl.getBoundingClientRect());
+
+    const layer = document.createElement('div');
+    layer.className = 'cam-swap-flip-layer';
+    document.body.appendChild(layer);
+
+    const animItems = [];
+    const addFlyingCard = (snap, fromRect, toRect, zIdx, radiusFrom, radiusTo, startOpacity = 1, endOpacity = 1) => {
+      if (!snap || fromRect.width < 4 || fromRect.height < 4 || toRect.width < 4 || toRect.height < 4) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'cam-swap-flip-card';
+      wrap.style.left = `${fromRect.left}px`;
+      wrap.style.top = `${fromRect.top}px`;
+      wrap.style.width = `${fromRect.width}px`;
+      wrap.style.height = `${fromRect.height}px`;
+      wrap.style.zIndex = String(zIdx);
+      wrap.style.borderRadius = `${radiusFrom}px`;
+      wrap.style.opacity = String(startOpacity);
+      wrap.style.transform = 'translate3d(0, 0, 0) scale(1)';
+      snap.style.width = '100%';
+      snap.style.height = '100%';
+      snap.style.display = 'block';
+      wrap.appendChild(snap);
+      layer.appendChild(wrap);
+      animItems.push({ wrap, fromRect, toRect, radiusFrom, radiusTo, endOpacity });
+    };
+
+    if (goingToSwapped) {
+      addFlyingCard(mainSnap, firstMainRect, lastMainRect, 2, 0, 5, 1, 0.96);
+      slotSnaps.forEach((snap, i) => {
+        addFlyingCard(snap, firstSlotRects[i], lastSlotRects[i], 3, 4, 6, 0.92, 1);
+      });
+    } else {
+      slotSnaps.forEach((snap, i) => {
+        addFlyingCard(snap, firstSlotRects[i], lastSlotRects[i], 2, 6, 4, 1, 0.94);
+      });
+      addFlyingCard(mainSnap, firstMainRect, lastMainRect, 3, 5, 0, 0.92, 1);
+    }
+
+    // 隐藏真实目标层以便与飞入卡片交叉淡入淡出
+    mainGridStage.classList.add('is-animating');
+    if (mainSlotEl) mainSlotEl.classList.add('is-animating');
+    gridEl.classList.add('is-animating');
+    void layer.offsetWidth;
+
+    let done = false;
+    let rafId = 0;
+    let settleTimerId = 0;
+    let timerId = 0;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (settleTimerId) clearTimeout(settleTimerId);
+      if (timerId) clearTimeout(timerId);
+      mainGridStage.classList.remove('is-animating');
+      if (mainSlotEl) mainSlotEl.classList.remove('is-animating');
+      gridEl.classList.remove('is-animating');
+      layer.remove();
+      if (activeFlipCleanup === cleanup) activeFlipCleanup = null;
+    };
+    activeFlipCleanup = cleanup;
+
+    rafId = requestAnimationFrame(() => {
+      layer.classList.add('is-active');
+      animItems.forEach(({ wrap, fromRect, toRect, radiusTo, endOpacity }) => {
+        const dx = toRect.left - fromRect.left;
+        const dy = toRect.top - fromRect.top;
+        const sx = toRect.width / Math.max(1, fromRect.width);
+        const sy = toRect.height / Math.max(1, fromRect.height);
+        wrap.style.transition = [
+          'transform 420ms cubic-bezier(0.22, 1, 0.36, 1)',
+          'border-radius 420ms cubic-bezier(0.22, 1, 0.36, 1)',
+          'opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)',
+        ].join(', ');
+        wrap.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+        wrap.style.borderRadius = `${radiusTo / Math.max(0.25, Math.min(sx, sy))}px`;
+        wrap.style.opacity = String(endOpacity);
+      });
+      // 卡片落位前开启平滑交叉渐显与微幅回弹缩放
+      settleTimerId = window.setTimeout(() => {
+        if (done) return;
+        mainGridStage.classList.remove('is-animating');
+        if (mainSlotEl) mainSlotEl.classList.remove('is-animating');
+        gridEl.classList.remove('is-animating');
+        layer.classList.add('is-settling');
+      }, 310);
+      timerId = window.setTimeout(cleanup, 520);
+    });
+  }
+
+  function getMainViewportRect() {
+    const isClean = document.body.classList.contains('clean-preview');
+    const leftOpen = !isClean && !document.body.classList.contains('panel-hidden');
+    const rightOpen = !isClean && !document.body.classList.contains('storyboard-hidden');
+    const leftEl = document.getElementById('panel');
+    const rightEl = document.getElementById('storyboardPanel');
+    const topEl = document.getElementById('topbar');
+    const left = leftOpen ? (leftEl?.offsetWidth || 296) : 0;
+    const right = rightOpen ? (rightEl?.offsetWidth || 320) : 0;
+    const top = isClean ? 0 : (topEl?.offsetHeight || 46);
+    return {
+      left,
+      top,
+      width: Math.max(64, window.innerWidth - left - right),
+      height: Math.max(64, window.innerHeight - top),
+      right: window.innerWidth - right,
+      bottom: window.innerHeight,
+    };
+  }
+
+  function clearActiveCellDrag() {
+    if (!activeCellDrag) return;
+    const prev = activeCellDrag;
+    activeCellDrag = null;
+    prev.cellEl?.classList.remove('is-dragging');
+    try { prev.cellEl?.releasePointerCapture(prev.pointerId); } catch (_) {}
+  }
+
+  function setSwapped(nextSwapped, { animate = true, announce = false } = {}) {
+    const target = Boolean(nextSwapped);
+    if (target === swapped) return;
+    clearActiveCellDrag();
+    if (target && !enabled) {
+      setEnabled(true, true);
+    }
+
+    const canAnimate = animate && enabled && !collapsed && !document.body.classList.contains('clean-preview');
+    let firstMainRect = null;
+    let firstSlotRects = null;
+    let mainSnap = null;
+    let slotSnaps = null;
+
+    if (canAnimate) {
+      syncMainGridStageBounds();
+      if (target) {
+        // 正常 → 互换
+        firstMainRect = getMainViewportRect();
+        firstSlotRects = slots.map((s) => s.cardEl.getBoundingClientRect());
+        const mainGlCanvas = renderMainSnapshot?.() || null;
+        if (mainGlCanvas) {
+          const pr = mainGlCanvas.width / Math.max(1, window.innerWidth);
+          mainSnap = createSnapshotCanvas(
+            mainGlCanvas,
+            firstMainRect.left * pr,
+            firstMainRect.top * pr,
+            firstMainRect.width * pr,
+            firstMainRect.height * pr,
+            Math.min(640, firstMainRect.width),
+            Math.min(360, firstMainRect.height)
+          );
+        }
+        slotSnaps = slots.map((s) => createSnapshotCanvas(s.canvas, 0, 0, s.canvas.width, s.canvas.height, s.canvas.width, s.canvas.height));
+      } else {
+        // 互换 → 正常
+        const mainStageEl = dock.querySelector('.cam-preview-main-stage');
+        firstMainRect = mainStageEl?.getBoundingClientRect() || mainSlotEl?.getBoundingClientRect() || null;
+        firstSlotRects = mainGridCells.map((c) => c.el.getBoundingClientRect());
+        const glCanvas = renderSwappedFrameNow?.() || null;
+        if (mainCanvasEl) {
+          mainSnap = createSnapshotCanvas(
+            mainCanvasEl,
+            0,
+            0,
+            mainCanvasEl.width,
+            mainCanvasEl.height,
+            mainCanvasEl.width,
+            mainCanvasEl.height
+          );
+        }
+        slotSnaps = mainGridCells.map((c, idx) => {
+          if (glCanvas && c.slot.enabled) {
+            const r = firstSlotRects[idx];
+            const glRect = glCanvas.getBoundingClientRect();
+            const pr = glCanvas.width / Math.max(1, glRect.width);
+            return createSnapshotCanvas(
+              glCanvas,
+              (r.left - glRect.left) * pr,
+              (r.top - glRect.top) * pr,
+              r.width * pr,
+              r.height * pr,
+              Math.min(512, r.width),
+              Math.min(288, r.height)
+            );
+          }
+          const src = slots[idx]?.canvas;
+          return src ? createSnapshotCanvas(src, 0, 0, src.width, src.height, src.width, src.height) : null;
+        });
+      }
+    }
+
+    swapped = target;
+    document.body.classList.toggle('director-swapped', swapped);
+    if (swapBtn) {
+      swapBtn.classList.toggle('is-active', swapped);
+      swapBtn.setAttribute('aria-pressed', String(swapped));
+      swapBtn.title = swapped ? '切回主视窗与右下角四机位预览 (X)' : '将四个机位与当前主视窗互换 (X)';
+    }
+    gridEl.classList.toggle('hidden', swapped);
+    mainSlotEl?.classList.toggle('hidden', !swapped);
+    mainGridStage.classList.toggle('hidden', !swapped);
+    syncMainGridStageBounds();
+    syncActiveUI();
+    markDirty();
+    lastMiniMainRefreshTime = 0;
+    if (swapped) {
+      renderMiniMainPreview();
+    }
+
+    if (canAnimate && firstMainRect && firstSlotRects) {
+      runSwapFlipAnimation(swapped, firstMainRect, firstSlotRects, mainSnap, slotSnaps);
+    }
+
+    onSwapChange?.(swapped, { announce });
   }
 
   function applySlotToViewport(slot) {
@@ -977,7 +1939,10 @@ export function createCameraPreviewGrid(options) {
     }
     slot.customPose = pose;
     slot.roll = Number.isFinite(pose.roll) ? pose.roll : 0;
-    slot.label = pose.focal ? `自定义(${Math.round(pose.focal)}mm)` : '自定义';
+    const perspSuffix = pose.perspProjId && pose.perspProjId !== 'none' && pose.perspProjName
+      ? ` · ${pose.perspProjName}`
+      : '';
+    slot.label = pose.focal ? `自定义(${Math.round(pose.focal)}mm)${perspSuffix}` : `自定义${perspSuffix}`;
     slot.enabled = true;
     activeSlotId = slot.id;
     syncActiveUI();
@@ -1031,13 +1996,22 @@ export function createCameraPreviewGrid(options) {
     enabled = Boolean(nextEnabled);
     if (persist) writeCamPreviewEnabled(enabled);
     if (toggleEl) toggleEl.checked = enabled;
-    dock.classList.toggle('hidden', !enabled);
+    if (!enabled) {
+      closeTargetMenu();
+      closePopover();
+      if (swapped) {
+        setSwapped(false, { animate: false, announce: false });
+      }
+    }
+    syncDockVisibility();
     if (enabled) {
       markDirty();
+      lastMiniMainRefreshTime = 0;
     }
   }
 
   function resetSelectedSlot(slotId = activeSlotId >= 1 ? activeSlotId : lastSelectedSlotId) {
+    clearActiveCellDrag();
     closePopover();
     const targetId = slotId >= 1 ? slotId : 1;
     const slot = slots.find((s) => s.id === targetId) || slots[0];
@@ -1055,6 +2029,7 @@ export function createCameraPreviewGrid(options) {
   }
 
   function resetAllSlots() {
+    clearActiveCellDrag();
     closePopover();
     slots.forEach((slot) => {
       slot.label = slot.defaultLabel;
@@ -1078,6 +2053,14 @@ export function createCameraPreviewGrid(options) {
 
   dock.querySelector('[data-action="capture"]')?.addEventListener('click', () => {
     captureViewportToSlot(activeSlotId >= 1 ? activeSlotId : (lastSelectedSlotId || 1));
+  });
+
+  swapBtn?.addEventListener('click', () => {
+    setSwapped(!swapped, { animate: true, announce: true });
+  });
+
+  collapseBtn?.addEventListener('click', () => {
+    setCollapsed(true, { persist: true });
   });
 
   dock.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
@@ -1215,11 +2198,170 @@ export function createCameraPreviewGrid(options) {
     if (extraGizmo) extraGizmo.visible = prevExtraVis;
   }
 
+  function renderMiniMainPreview() {
+    if (!mainCanvasEl || !mainCanvasCtx) return;
+    const stateInfo = getSceneState?.();
+    if (!stateInfo) return;
+    const { renderer, scene, mainCamera, transformHelper, viewW, viewH } = stateInfo;
+    if (!renderer || !scene || !mainCamera || viewW < 8 || viewH < 8) return;
+
+    const tw = Math.min(420, Math.max(96, Math.floor(viewW)));
+    const th = Math.min(236, Math.max(54, Math.floor(viewH)));
+    const prevAspect = mainCamera.aspect;
+    mainCamera.aspect = tw / th;
+    mainCamera.updateProjectionMatrix();
+
+    const prevHelperVis = transformHelper ? transformHelper.visible : false;
+    if (transformHelper) transformHelper.visible = false;
+    const extraGizmo = stateInfo.jointGizmoGroup || null;
+    const prevExtraVis = extraGizmo ? extraGizmo.visible : false;
+    if (extraGizmo) extraGizmo.visible = false;
+
+    const prevScissorTest = renderer.getScissorTest();
+    renderer.setViewport(0, 0, tw, th);
+    renderer.setScissor(0, 0, tw, th);
+    renderer.setScissorTest(true);
+    if (stateInfo.isDepthMode) {
+      updateDepthRangeForCamera?.(mainCamera);
+      const prevTM = renderer.toneMapping;
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.render(scene, mainCamera);
+      renderer.toneMapping = prevTM;
+    } else {
+      renderer.render(scene, mainCamera);
+    }
+
+    const pr = renderer.getPixelRatio();
+    const pw = Math.max(1, Math.round(tw * pr));
+    const ph = Math.max(1, Math.round(th * pr));
+    const srcW = Math.min(pw, renderer.domElement.width);
+    const srcH = Math.min(ph, renderer.domElement.height);
+    const srcY = Math.max(0, renderer.domElement.height - srcH);
+
+    if (srcW > 0 && srcH > 0) {
+      mainCanvasCtx.clearRect(0, 0, mainCanvasEl.width, mainCanvasEl.height);
+      mainCanvasCtx.drawImage(
+        renderer.domElement,
+        0,
+        srcY,
+        srcW,
+        srcH,
+        0,
+        0,
+        mainCanvasEl.width,
+        mainCanvasEl.height
+      );
+    }
+
+    renderer.setScissorTest(prevScissorTest);
+    renderer.setViewport(0, 0, viewW, viewH);
+    mainCamera.aspect = prevAspect;
+    mainCamera.updateProjectionMatrix();
+    if (transformHelper) transformHelper.visible = prevHelperVis;
+    if (extraGizmo) extraGizmo.visible = prevExtraVis;
+    syncMainPreviewFooter();
+  }
+
+  function renderSwappedMainViewports() {
+    if (!swapped) return false;
+    const stateInfo = getSceneState?.();
+    if (!stateInfo) return false;
+    const { renderer, scene, fov, transformHelper, jointGizmoGroup, isDepthMode } = stateInfo;
+    if (!renderer || !scene) return false;
+
+    const canvasRect = renderer.domElement.getBoundingClientRect();
+    if (canvasRect.width < 8 || canvasRect.height < 8) return false;
+
+    const prevHelperVis = transformHelper ? transformHelper.visible : false;
+    if (transformHelper) transformHelper.visible = false;
+    const prevExtraVis = jointGizmoGroup ? jointGizmoGroup.visible : false;
+    if (jointGizmoGroup) jointGizmoGroup.visible = false;
+
+    const prevScissorTest = renderer.getScissorTest();
+    const prevClearColor = new THREE.Color();
+    renderer.getClearColor(prevClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+    const prevTM = renderer.toneMapping;
+
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, canvasRect.width, canvasRect.height);
+    renderer.setClearColor(0x181819, 1);
+    renderer.clear(true, true, true);
+
+    const framing = resolveActiveFraming();
+    if (isDepthMode) renderer.toneMapping = THREE.NoToneMapping;
+
+    renderer.setScissorTest(true);
+    mainGridCells.forEach(({ slot, el }) => {
+      if (!slot.enabled || !framing.valid || !framing.bounds || framing.bounds.isEmpty()) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) return;
+      const x = Math.round(r.left - canvasRect.left);
+      const w = Math.max(1, Math.round(r.width));
+      const h = Math.max(1, Math.round(r.height));
+      const y = Math.round(canvasRect.bottom - r.bottom);
+      const aspect = w / h;
+
+      previewCam.fov = slot.customPose ? slot.customPose.fov : fov;
+      previewCam.aspect = aspect;
+      previewCam.updateProjectionMatrix();
+      previewCam.up.set(0, 1, 0);
+
+      const pose = computeSlotPose(slot, aspect, previewCam.fov);
+      if (!pose) return;
+      if (pose.isCustom) {
+        previewCam.position.copy(pose.position);
+        if (pose.quaternion && targetMode === 'scene') {
+          previewCam.quaternion.copy(pose.quaternion);
+        } else {
+          previewCam.lookAt(pose.target);
+          const rDeg = pose.roll ?? 0;
+          if (Math.abs(rDeg) > 1e-4) {
+            previewRollQuat.setFromAxisAngle(previewRollAxis, THREE.MathUtils.degToRad(rDeg));
+            previewCam.quaternion.multiply(previewRollQuat);
+          }
+        }
+      } else {
+        previewCam.position.copy(pose.position);
+        previewCam.lookAt(pose.target);
+        const rDeg = pose.roll ?? 0;
+        if (Math.abs(rDeg) > 1e-4) {
+          previewRollQuat.setFromAxisAngle(previewRollAxis, THREE.MathUtils.degToRad(rDeg));
+          previewCam.quaternion.multiply(previewRollQuat);
+        }
+      }
+      previewCam.updateMatrixWorld(true);
+
+      renderer.setViewport(x, y, w, h);
+      renderer.setScissor(x, y, w, h);
+      if (isDepthMode) updateDepthRangeForCamera?.(previewCam);
+      renderer.render(scene, previewCam);
+    });
+
+    if (isDepthMode) renderer.toneMapping = prevTM;
+    renderer.setClearColor(prevClearColor, prevClearAlpha);
+    renderer.setScissorTest(prevScissorTest);
+    renderer.setViewport(0, 0, canvasRect.width, canvasRect.height);
+    if (transformHelper) transformHelper.visible = prevHelperVis;
+    if (jointGizmoGroup) jointGizmoGroup.visible = prevExtraVis;
+    return true;
+  }
+
   function update(now = performance.now()) {
     if (!enabled) return;
     if (document.body.classList.contains('clean-preview') || document.body.classList.contains('shot-mode')) {
       return;
     }
+
+    if (swapped) {
+      if (!collapsed && now - lastMiniMainRefreshTime >= 110) {
+        lastMiniMainRefreshTime = now;
+        renderMiniMainPreview();
+      }
+      return;
+    }
+
+    if (collapsed) return;
 
     if (dirtySlotIds.size > 0) {
       const nextId = dirtySlotIds.values().next().value;
@@ -1242,13 +2384,21 @@ export function createCameraPreviewGrid(options) {
 
   return {
     dock,
+    collapsedBtn,
+    mainGridStage,
     popover,
     targetMenu,
     slots,
     isEnabled: () => enabled,
     setEnabled,
+    isCollapsed: () => collapsed,
+    setCollapsed,
+    isSwapped: () => swapped,
+    setSwapped,
+    renderSwappedMainViewports,
     getTargetMode: () => targetMode,
     setTargetMode,
+    lockTargetObject,
     lockCurrentSelection,
     getLockedTarget: () => (targetMode === 'scene' ? null : lockedTargets[targetMode]),
     getActiveFraming: resolveActiveFraming,
@@ -1267,7 +2417,12 @@ export function createCameraPreviewGrid(options) {
     resetAllSlots,
     update,
     dispose: () => {
+      activeFlipCleanup?.();
+      layoutObserver.disconnect();
+      window.removeEventListener('resize', handleStageResize);
       dock.remove();
+      collapsedBtn.remove();
+      mainGridStage.remove();
       popover.remove();
       targetMenu.remove();
     },

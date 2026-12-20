@@ -6,27 +6,46 @@
  * ==========================================================*/
 import { qingIconSvg } from './qingicon.js';
 import { DOLL_JOINT_DEFS, DOLL_POSE_PRESETS } from './articulatedDoll.js';
+import { ALL_CAM_PRESETS, CAM_PICKER_GROUPS } from './cameraPresets.js';
+import {
+  CAMERA_MOVE_GROUPS,
+  CAMERA_MOVE_OPTIONS,
+  getCameraMoveInfo,
+  getCameraMovePrompt,
+  normalizeCameraMove,
+} from './cameraMoves.js';
+import { createCustomSelectTrigger, openCustomSelectMenu } from './customSelect.js';
+import { PERSPECTIVE_MAP } from './perspectiveLibrary.js';
+
+export { CAMERA_MOVE_OPTIONS, CAMERA_MOVE_GROUPS, getCameraMovePrompt, normalizeCameraMove };
 
 const STORAGE_PREFIX = 'glb_studio_storyboard_v1:';
 const COLLAPSED_KEY = 'glb_studio_storyboard_collapsed';
 const PROP_COLLAPSED_KEY = 'glb_studio_prop_form_collapsed';
 const PAGE_SIZE = 4;
 
-export const SHOT_SIZE_OPTIONS = [
-  '大远景',
-  '远景',
-  '全景',
-  '中景',
-  '中近景',
-  '近景',
-  '特写',
-  '大特写',
-  '俯视',
-  '鸟瞰',
-  '平视',
-  '低角度',
-  '入内',
-];
+const COMMON_SHOT_GROUP = CAM_PICKER_GROUPS.find((g) => g.title === '常用景别与机位');
+export const SHOT_SIZE_OPTIONS = COMMON_SHOT_GROUP
+  ? COMMON_SHOT_GROUP.keys.map((k) => ALL_CAM_PRESETS[k]?.label).filter(Boolean)
+  : [
+    '远景',
+    '全景',
+    '中景',
+    '近景',
+    '特写',
+    '大特写',
+    '俯拍',
+    '顶拍',
+    '侧拍',
+    '反打',
+    '正面',
+    '过肩',
+    '低角度',
+    '鸟瞰',
+    '侧俯45°',
+    '平视',
+    '荷兰角',
+  ];
 
 export const QUICK_SHOT_FRAMES = [
   { key: 'long_shot', label: '远景', shotSize: '远景' },
@@ -34,16 +53,6 @@ export const QUICK_SHOT_FRAMES = [
   { key: 'medium_shot', label: '中景', shotSize: '中景' },
   { key: 'close_shot', label: '近景', shotSize: '近景' },
   { key: 'closeup', label: '特写', shotSize: '特写' },
-];
-
-export const CAMERA_MOVE_OPTIONS = [
-  '固定',
-  '推镜',
-  '拉镜',
-  '摇镜',
-  '移镜',
-  '环绕',
-  '漫游',
 ];
 
 export const DURATION_OPTIONS = ['1.5s', '2.0s', '3.0s', '5.0s', '8.0s'];
@@ -497,12 +506,39 @@ function wrapTextLines(ctx, text, maxWidth) {
   return lines.length ? lines : ['（暂无内容说明）'];
 }
 
+function fitCanvasText(ctx, text, maxWidth) {
+  const raw = String(text || '');
+  if (!raw || maxWidth <= 0 || ctx.measureText(raw).width <= maxWidth) return raw;
+  let end = raw.length;
+  while (end > 1 && ctx.measureText(`${raw.slice(0, end)}…`).width > maxWidth) {
+    end -= 1;
+  }
+  return end > 0 ? `${raw.slice(0, end)}…` : raw;
+}
+
+function getShotPerspectiveMeta(shot) {
+  const cam = shot?.camera;
+  const projId = cam?.perspProjId;
+  if (!projId || projId === 'none') return null;
+  const def = PERSPECTIVE_MAP[projId];
+  const name = cam.perspProjName || def?.name || '';
+  if (!name) return null;
+  const cat = def?.cat || '';
+  const fovNum = Number(cam.perspFovOverride);
+  const fovLabel = Number.isFinite(fovNum) && fovNum > 0 ? `${Math.round(fovNum)}°` : '';
+  const shortText = fovLabel ? `${name} · ${fovLabel}` : name;
+  const detailText = [name, cat, fovLabel ? `扩展视角 ${fovLabel}` : ''].filter(Boolean).join(' · ');
+  return { projId, name, cat, fovLabel, shortText, detailText };
+}
+
 export function createStoryboardPanel(options) {
   const {
     container = document.getElementById('app') || document.body,
     getContext,
     onFrameShotSize,
     onApplyShot,
+    onChangeShotSize,
+    onChangeShotMove,
     onSelectSubjectByName,
     onStopPlayback,
     onPreviewPropDrag,
@@ -523,6 +559,7 @@ export function createStoryboardPanel(options) {
   let shots = [];
   let activeShotId = null;
   let currentPage = 0;
+  let draggingShotId = null;
   let propStyle = PROP_STYLE_OPTIONS[0].key;
   let propRole = 'male';
   let propHeight = 'standard';
@@ -541,6 +578,7 @@ export function createStoryboardPanel(options) {
   let exportBlob = null;
   let exportUrl = '';
   let exportScope = 'all';
+  let exportMode = 'sheet'; // 'sheet'（默认：导出分镜图） | 'storyboard'（导出故事版）
   let activeDragCleanup = null;
 
   /* ---------- 1. 构建右侧分镜层面板 DOM ---------- */
@@ -703,13 +741,21 @@ export function createStoryboardPanel(options) {
     </div>
 
     <div class="sb-footer">
-      <button type="button" class="btn primary sb-export-btn" id="sbExportBtn" title="生成传统双栏分镜稿长图预览与下载">
-        <span class="qi">${qingIconSvg('download')}</span>
-        <span>导出分镜图</span>
-      </button>
-      <button type="button" class="btn ghost sb-json-btn" id="sbExportJsonBtn" title="一键导出所有模型已保存的分镜 JSON 配置文件">导出配置</button>
-      <button type="button" class="btn ghost sb-json-btn" id="sbImportJsonBtn" title="导入分镜 JSON 配置文件">导入</button>
-      <button type="button" class="btn ghost sb-clear-btn" id="sbClearBtn" title="清空当前模型分镜">清空</button>
+      <div class="sb-footer-export-row">
+        <select id="sbExportModeSel" class="sb-export-mode-sel" aria-label="导出样式" title="选择导出分镜图（传统双栏表格）或导出故事版（2×2 画面分镜板）">
+          <option value="sheet">导出分镜图</option>
+          <option value="storyboard">导出故事版</option>
+        </select>
+        <button type="button" class="btn primary sb-export-btn" id="sbExportBtn" title="生成传统双栏分镜稿长图预览与下载">
+          <span class="qi">${qingIconSvg('download')}</span>
+          <span id="sbExportBtnLabel">预览导出</span>
+        </button>
+      </div>
+      <div class="sb-footer-ops-row">
+        <button type="button" class="btn ghost sb-json-btn" id="sbExportJsonBtn" title="一键导出所有模型已保存的分镜 JSON 配置文件">导出配置</button>
+        <button type="button" class="btn ghost sb-json-btn" id="sbImportJsonBtn" title="导入分镜 JSON 配置文件">导入</button>
+        <button type="button" class="btn ghost sb-clear-btn" id="sbClearBtn" title="清空当前模型分镜">清空</button>
+      </div>
     </div>
   `;
 
@@ -736,10 +782,14 @@ export function createStoryboardPanel(options) {
     <div class="shot-grid-modal sb-export-modal">
       <div class="shot-grid-head">
         <div class="shot-grid-title-wrap">
-          <h2>分镜稿导出预览</h2>
+          <h2 id="sbExportTitle">分镜稿导出预览</h2>
           <span class="shot-grid-meta" id="sbExportMeta">—</span>
         </div>
         <div class="shot-grid-actions">
+          <div class="tb-seg sb-export-mode" id="sbExportModeGroup" role="group" aria-label="导出样式">
+            <button type="button" class="tb-btn on" data-export-mode="sheet">导出分镜图</button>
+            <button type="button" class="tb-btn" data-export-mode="storyboard">导出故事版</button>
+          </div>
           <div class="tb-seg sb-export-scope hidden" id="sbExportScopeGroup" role="group" aria-label="导出范围">
             <button type="button" class="tb-btn on" data-scope="all">全部页</button>
             <button type="button" class="tb-btn" data-scope="page" id="sbExportPageScopeBtn">仅当前页</button>
@@ -750,10 +800,10 @@ export function createStoryboardPanel(options) {
         </div>
       </div>
       <div class="shot-grid-stage sb-export-stage">
-        <img id="sbExportPreviewImg" alt="传统分镜稿导出预览图" />
+        <img id="sbExportPreviewImg" alt="分镜稿导出预览图" />
       </div>
       <div class="shot-grid-foot">
-        <span class="hint sb-export-hint">传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明与对象标记。</span>
+        <span class="hint sb-export-hint" id="sbExportHint">传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明与对象标记。</span>
         <div class="shot-grid-actions">
           <button type="button" class="btn primary" id="sbDownloadExportBtn">下载 PNG</button>
           <button type="button" class="btn ghost" id="sbCloseExportBtn">关闭</button>
@@ -817,15 +867,20 @@ export function createStoryboardPanel(options) {
   const elPrevPageBtn = panel.querySelector('#sbPrevPageBtn');
   const elNextPageBtn = panel.querySelector('#sbNextPageBtn');
   const elPageNums = panel.querySelector('#sbPageNums');
+  const elExportModeSel = panel.querySelector('#sbExportModeSel');
   const elExportBtn = panel.querySelector('#sbExportBtn');
+  const elExportBtnLabel = panel.querySelector('#sbExportBtnLabel');
   const elExportJsonBtn = panel.querySelector('#sbExportJsonBtn');
   const elImportJsonBtn = panel.querySelector('#sbImportJsonBtn');
   const elClearBtn = panel.querySelector('#sbClearBtn');
 
+  const elExportTitle = exportOverlay.querySelector('#sbExportTitle');
   const elExportMeta = exportOverlay.querySelector('#sbExportMeta');
   const elExportImg = exportOverlay.querySelector('#sbExportPreviewImg');
+  const elExportModeGroup = exportOverlay.querySelector('#sbExportModeGroup');
   const elExportScopeGroup = exportOverlay.querySelector('#sbExportScopeGroup');
   const elExportPageScopeBtn = exportOverlay.querySelector('#sbExportPageScopeBtn');
+  const elExportHint = exportOverlay.querySelector('#sbExportHint');
   const elDownloadExportBtn = exportOverlay.querySelector('#sbDownloadExportBtn');
   const elCloseExportBtn = exportOverlay.querySelector('#sbCloseExportBtn');
   const elCloseExportTop = exportOverlay.querySelector('#sbCloseExportTop');
@@ -1044,15 +1099,25 @@ export function createStoryboardPanel(options) {
   function refreshContextStrip() {
     const ctx = getContext?.();
     if (!ctx) return;
-    const subjectText = ctx.selectedObjectLabel ? `焦点: ${ctx.selectedObjectLabel}` : '焦点: 整场景';
+    const isCharFocus = ctx.selectedObjectKind === 'character';
+    const subjectText = ctx.selectedObjectLabel
+      ? `${isCharFocus ? '焦点(人物)' : '焦点'}: ${ctx.selectedObjectLabel}`
+      : '焦点: 整场景';
     elFocusSubject.textContent = subjectText;
+    elFocusSubject.title = ctx.selectedObjectLabel
+      ? `${isCharFocus ? '当前焦点人物' : '当前焦点对象'}：${ctx.selectedObjectLabel}`
+      : '当前焦点：整场景（点击场景物体或人物模型即可设为焦点）';
     elFocusSubject.classList.toggle('has-target', Boolean(ctx.selectedObjectLabel));
+    elFocusSubject.classList.toggle('is-character', Boolean(ctx.selectedObjectLabel) && isCharFocus);
 
     const inferred = ctx.inferShotSize ? ctx.inferShotSize() : '全景';
     const focalMm = Math.round(ctx.focal || 24);
     const modeLabel = ctx.camMode === 'fly' ? '漫游' : '轨道';
     const aspectTag = ctx.showFrameGuide && ctx.lensAspect ? ` · ${ctx.lensAspect}` : '';
-    elFocusLens.textContent = `${focalMm}mm · ${inferred} · ${modeLabel}${aspectTag}`;
+    const perspStripTag = ctx.perspProjId && ctx.perspProjId !== 'none' && ctx.perspProjName
+      ? ` · ${ctx.perspProjName}`
+      : '';
+    elFocusLens.textContent = `${focalMm}mm · ${inferred} · ${modeLabel}${aspectTag}${perspStripTag}`;
 
     if (ctx.nextAutoPropColor && ctx.nextAutoPropColor !== nextAutoColor) {
       nextAutoColor = ctx.nextAutoPropColor;
@@ -1092,9 +1157,10 @@ export function createStoryboardPanel(options) {
     if (!ctx) return null;
     const shotSize = ctx.inferShotSize ? ctx.inferShotSize() : '全景';
     const camMode = ctx.camMode === 'fly' ? 'fly' : 'orbit';
-    const cameraMove = ctx.autoOrbit ? '环绕' : (camMode === 'fly' ? '漫游' : '固定');
+    const cameraMove = ctx.autoOrbit ? '弧线环绕' : (camMode === 'fly' ? '无人机俯冲逼近' : '固定机位');
     const subjectLabel = ctx.selectedObjectLabel || '';
     const subjectRawName = ctx.selectedObjectRawName || '';
+    const subjectKind = ctx.selectedObjectKind || '';
     const subjectMeshIndex = typeof ctx.selectedObjectMeshIndex === 'number' ? ctx.selectedObjectMeshIndex : -1;
     const nextNum = padIndex(shots.length);
     const defaultTitle = subjectLabel ? `${subjectLabel} · ${shotSize}` : `镜${nextNum} · ${shotSize}`;
@@ -1109,6 +1175,7 @@ export function createStoryboardPanel(options) {
       notes: '',
       subjectLabel,
       subjectRawName,
+      subjectKind,
       subjectMeshIndex,
       thumbnail,
       camera: ctx.captureCameraPose(),
@@ -1148,10 +1215,12 @@ export function createStoryboardPanel(options) {
     if (ctx.selectedObjectLabel) {
       cur.subjectLabel = ctx.selectedObjectLabel;
       cur.subjectRawName = ctx.selectedObjectRawName || '';
+      cur.subjectKind = ctx.selectedObjectKind || '';
       cur.subjectMeshIndex = typeof ctx.selectedObjectMeshIndex === 'number' ? ctx.selectedObjectMeshIndex : -1;
     } else if (!cur.subjectLabel) {
       cur.subjectLabel = '';
       cur.subjectRawName = '';
+      cur.subjectKind = '';
       cur.subjectMeshIndex = -1;
     }
     activeShotId = cur.id;
@@ -1188,6 +1257,179 @@ export function createStoryboardPanel(options) {
     currentPage = Math.floor(next / PAGE_SIZE);
     saveShots();
     renderList();
+  }
+
+  let dragGhostEl = null;
+  let suppressNextCardClick = false;
+
+  function clearDragVisuals() {
+    elList.querySelectorAll('.sb-row').forEach((el) => {
+      el.classList.remove('is-dragging', 'is-drag-over-before', 'is-drag-over-after');
+    });
+    panel.querySelectorAll('.is-drop-target').forEach((el) => {
+      el.classList.remove('is-drop-target');
+    });
+    if (dragGhostEl) {
+      dragGhostEl.remove();
+      dragGhostEl = null;
+    }
+    document.body.classList.remove('sb-is-reordering');
+  }
+
+  function reorderShot(fromIdx, toIdx) {
+    if (fromIdx < 0 || fromIdx >= shots.length) return;
+    const clampedTo = Math.max(0, Math.min(shots.length, toIdx));
+    const insertIdx = fromIdx < clampedTo ? clampedTo - 1 : clampedTo;
+    if (insertIdx === fromIdx || insertIdx < 0 || insertIdx >= shots.length) return;
+    stopPlayback();
+    const [item] = shots.splice(fromIdx, 1);
+    shots.splice(insertIdx, 0, item);
+    currentPage = Math.floor(insertIdx / PAGE_SIZE);
+    saveShots();
+    renderList();
+    onToast?.(`已将分镜调整至第 ${padIndex(insertIdx)} 镜`);
+  }
+
+  function bindPageDropTarget(btn, getTargetPage) {
+    if (!btn) return;
+    btn._getDropTargetPage = getTargetPage;
+  }
+
+  function startPointerReorder(e, shot, row) {
+    if (e.button !== 0 || shots.length <= 1) return;
+    const fromIdx = shots.findIndex((s) => s.id === shot.id);
+    if (fromIdx < 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const pointerId = e.pointerId;
+    let active = false;
+    let targetRowId = null;
+    let placeAfter = false;
+    let targetPage = null;
+
+    const hitTestPageButtons = (cx, cy) => {
+      const candidates = [elPrevPageBtn, elNextPageBtn, ...elPageNums.querySelectorAll('.sb-page-num')];
+      for (const btn of candidates) {
+        if (!btn || btn.disabled || typeof btn._getDropTargetPage !== 'function') continue;
+        const p = btn._getDropTargetPage();
+        if (p === currentPage || p < 0 || p >= getTotalPages()) continue;
+        const r = btn.getBoundingClientRect();
+        if (cx >= r.left - 2 && cx <= r.right + 2 && cy >= r.top - 4 && cy <= r.bottom + 4) {
+          return { btn, page: p };
+        }
+      }
+      return null;
+    };
+
+    const hitTestRows = (cx, cy) => {
+      const listRect = elList.getBoundingClientRect();
+      if (cx < listRect.left - 40 || cx > listRect.right + 40) return null;
+      const rows = [...elList.querySelectorAll('.sb-row')];
+      if (!rows.length) return null;
+      for (const rEl of rows) {
+        const rect = rEl.getBoundingClientRect();
+        if (cy >= rect.top && cy <= rect.bottom) {
+          return { el: rEl, id: rEl.dataset.shotId, after: cy > rect.top + rect.height / 2 };
+        }
+      }
+      const firstRect = rows[0].getBoundingClientRect();
+      if (cy < firstRect.top) {
+        return { el: rows[0], id: rows[0].dataset.shotId, after: false };
+      }
+      const last = rows[rows.length - 1];
+      return { el: last, id: last.dataset.shotId, after: true };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      draggingShotId = null;
+      clearDragVisuals();
+    };
+
+    const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!active) {
+        if (Math.hypot(dx, dy) < 5) return;
+        active = true;
+        draggingShotId = shot.id;
+        row.classList.add('is-dragging');
+        document.body.classList.add('sb-is-reordering');
+        const ghost = document.createElement('div');
+        ghost.className = 'sb-drag-ghost';
+        const gNum = document.createElement('span');
+        gNum.className = 'sb-drag-ghost-num';
+        gNum.textContent = padIndex(fromIdx);
+        const gTxt = document.createElement('span');
+        gTxt.textContent = (shot.title || shot.shotSize || '分镜').trim();
+        ghost.append(gNum, gTxt);
+        document.body.appendChild(ghost);
+        dragGhostEl = ghost;
+      }
+      ev.preventDefault();
+      if (dragGhostEl) {
+        dragGhostEl.style.left = `${ev.clientX}px`;
+        dragGhostEl.style.top = `${ev.clientY}px`;
+      }
+      elList.querySelectorAll('.sb-row').forEach((el) => {
+        el.classList.remove('is-drag-over-before', 'is-drag-over-after');
+      });
+      panel.querySelectorAll('.is-drop-target').forEach((el) => {
+        el.classList.remove('is-drop-target');
+      });
+      targetRowId = null;
+      targetPage = null;
+
+      const pageHit = hitTestPageButtons(ev.clientX, ev.clientY);
+      if (pageHit) {
+        pageHit.btn.classList.add('is-drop-target');
+        targetPage = pageHit.page;
+        return;
+      }
+      const rowHit = hitTestRows(ev.clientX, ev.clientY);
+      if (rowHit && rowHit.id !== shot.id) {
+        rowHit.el.classList.add(rowHit.after ? 'is-drag-over-after' : 'is-drag-over-before');
+        targetRowId = rowHit.id;
+        placeAfter = rowHit.after;
+      }
+    };
+
+    const onUp = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = active;
+      const dropPage = targetPage;
+      const dropRowId = targetRowId;
+      const dropAfter = placeAfter;
+      cleanup();
+      if (!wasActive) return;
+      suppressNextCardClick = true;
+      window.setTimeout(() => { suppressNextCardClick = false; }, 120);
+      if (dropPage !== null) {
+        const rawTo = dropPage > currentPage
+          ? Math.min(shots.length, dropPage * PAGE_SIZE)
+          : Math.min(shots.length, (dropPage + 1) * PAGE_SIZE);
+        reorderShot(fromIdx, rawTo);
+        return;
+      }
+      if (dropRowId) {
+        const targetIdx = shots.findIndex((s) => s.id === dropRowId);
+        if (targetIdx >= 0) {
+          reorderShot(fromIdx, targetIdx + (dropAfter ? 1 : 0));
+        }
+      }
+    };
+
+    const onCancel = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
   }
 
   function deleteShot(shotId) {
@@ -1339,6 +1581,7 @@ export function createStoryboardPanel(options) {
         btn.setAttribute('aria-current', 'page');
       }
       btn.addEventListener('click', () => goToPage(item));
+      bindPageDropTarget(btn, () => item);
       elPageNums.appendChild(btn);
     });
   }
@@ -1412,7 +1655,32 @@ export function createStoryboardPanel(options) {
       hoverMask.textContent = '定位机位';
 
       thumbBtn.append(numBadge, hoverMask);
-      thumbBtn.addEventListener('click', () => activateShot(shot.id));
+      thumbBtn.addEventListener('click', () => {
+        if (suppressNextCardClick) return;
+        activateShot(shot.id);
+      });
+
+      const dragHandle = document.createElement('button');
+      dragHandle.type = 'button';
+      dragHandle.className = 'sb-drag-handle';
+      dragHandle.title = '按住拖拽调整分镜顺序（可拖至页码跨页）';
+      dragHandle.setAttribute('aria-label', `拖拽调整分镜 ${padIndex(idx)} 顺序`);
+      dragHandle.innerHTML = qingIconSvg('grip');
+      dragHandle.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        startPointerReorder(e, shot, row);
+      });
+
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'sb-thumb-wrap';
+      thumbWrap.append(thumbBtn, dragHandle);
+
+      // 卡片空白区域也支持按住拖拽排序，避开输入框、下拉框及操作按钮
+      row.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('input, textarea, select, button, .sb-move-trigger')) return;
+        startPointerReorder(e, shot, row);
+      });
 
       const specsRow = document.createElement('div');
       specsRow.className = 'sb-left-selects';
@@ -1434,26 +1702,75 @@ export function createStoryboardPanel(options) {
       }
       sizeSel.value = shot.shotSize || '全景';
       sizeSel.addEventListener('change', () => {
+        stopPlayback();
         shot.shotSize = sizeSel.value;
+        activeShotId = shot.id;
+        syncActiveCardUI();
         saveShots();
+        if (onChangeShotSize) {
+          onChangeShotSize(shot, {
+            onUpdated: (patch = {}) => {
+              if (patch.camera) shot.camera = patch.camera;
+              if (patch.thumbnail) shot.thumbnail = patch.thumbnail;
+              if (typeof patch.subjectLabel === 'string' && !shot.subjectLabel) {
+                shot.subjectLabel = patch.subjectLabel;
+              }
+              if (typeof patch.subjectKind === 'string' && !shot.subjectKind) {
+                shot.subjectKind = patch.subjectKind;
+              }
+              saveShots();
+              updateShotRowUI(shot.id);
+              refreshContextStrip();
+            },
+          });
+        }
       });
 
-      const moveSel = document.createElement('select');
-      moveSel.className = 'sb-mini-select';
-      moveSel.title = '运镜方式';
-      CAMERA_MOVE_OPTIONS.forEach((optLabel) => {
-        const o = document.createElement('option');
-        o.value = optLabel;
-        o.textContent = optLabel;
-        moveSel.appendChild(o);
+      const normMove = normalizeCameraMove(shot.cameraMove);
+      shot.cameraMove = normMove;
+      const movePromptText = getCameraMovePrompt(normMove);
+      const { button: moveTrigger, textEl: moveTriggerText } = createCustomSelectTrigger({
+        className: 'sb-move-trigger',
+        label: normMove,
+        title: movePromptText ? `运镜方式：${normMove}\n${movePromptText}` : '运镜方式',
+        ariaLabel: `选择运镜方式（当前：${normMove}）`,
       });
-      moveSel.value = shot.cameraMove || '固定';
-      moveSel.addEventListener('change', () => {
-        shot.cameraMove = moveSel.value;
-        saveShots();
+      const moveMenuGroups = CAMERA_MOVE_GROUPS.map((grp) => ({
+        label: grp.title,
+        items: grp.items.map((item) => ({
+          value: item.label,
+          label: item.label,
+          title: item.summary || item.prompt,
+        })),
+      }));
+      moveTrigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCustomSelectMenu(moveTrigger, {
+          groups: moveMenuGroups,
+          value: shot.cameraMove,
+          minWidth: 184,
+          onSelect: (nextVal) => {
+            stopPlayback();
+            shot.cameraMove = normalizeCameraMove(nextVal);
+            const nextPrompt = getCameraMovePrompt(shot.cameraMove);
+            moveTriggerText.textContent = shot.cameraMove;
+            moveTrigger.title = nextPrompt ? `运镜方式：${shot.cameraMove}\n${nextPrompt}` : '运镜方式';
+            moveTrigger.setAttribute('aria-label', `选择运镜方式（当前：${shot.cameraMove}）`);
+            const promptEl = row.querySelector('.sb-move-prompt-text');
+            if (promptEl) {
+              promptEl.textContent = nextPrompt;
+              promptEl.parentElement.title = `${nextPrompt}\n点击复制运镜提示词`;
+            }
+            activeShotId = shot.id;
+            syncActiveCardUI();
+            saveShots();
+            onChangeShotMove?.(shot);
+            refreshContextStrip();
+          },
+        });
       });
 
-      specsRow.append(sizeSel, moveSel);
+      specsRow.append(sizeSel, moveTrigger);
 
       const lensMeta = document.createElement('div');
       lensMeta.className = 'sb-lens-meta';
@@ -1461,11 +1778,19 @@ export function createStoryboardPanel(options) {
       const modeVal = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
       const rollVal = Math.round(Number(shot.camera?.roll || 0));
       const rollText = Math.abs(rollVal) >= 1 ? ` · ${rollVal > 0 ? '+' : ''}${rollVal}°` : '';
+      const perspMeta = getShotPerspectiveMeta(shot);
+      const perspTag = perspMeta ? ` · ${perspMeta.name}` : '';
       const frameVal = shot.camera?.sensorFrameLabel || '';
-      lensMeta.textContent = `${focalVal}mm · ${modeVal}${rollText}`;
-      lensMeta.title = frameVal ? `${focalVal}mm · ${frameVal} · ${modeVal}${rollText}` : lensMeta.textContent;
+      lensMeta.textContent = `${focalVal}mm · ${modeVal}${rollText}${perspTag}`;
+      lensMeta.title = [
+        `${focalVal}mm`,
+        frameVal,
+        modeVal,
+        rollText ? rollText.slice(3) : '',
+        perspMeta ? `透视：${perspMeta.detailText}` : '',
+      ].filter(Boolean).join(' · ');
 
-      left.append(thumbBtn, specsRow, lensMeta);
+      left.append(thumbWrap, specsRow, lensMeta);
 
       /* ---- 右栏：内容说明与对象关联 ---- */
       const right = document.createElement('div');
@@ -1515,14 +1840,16 @@ export function createStoryboardPanel(options) {
       bottomRow.className = 'sb-row-foot';
 
       if (shot.subjectLabel) {
+        const isCharShot = shot.subjectKind === 'character'
+          || /^(prop_character_|agent_character_)/.test(shot.subjectRawName || '');
         const subjBtn = document.createElement('button');
         subjBtn.type = 'button';
-        subjBtn.className = 'sb-subject-link';
-        subjBtn.title = `选中场景物品：${shot.subjectLabel}`;
+        subjBtn.className = 'sb-subject-link' + (isCharShot ? ' is-character' : '');
+        subjBtn.title = `${isCharShot ? '选中场景人物' : '选中场景物品'}：${shot.subjectLabel}`;
         subjBtn.innerHTML = `<span class="qi">${qingIconSvg('focus')}</span><span class="sb-subject-txt"></span>`;
         subjBtn.querySelector('.sb-subject-txt').textContent = shot.subjectLabel;
         subjBtn.addEventListener('click', () => {
-          onSelectSubjectByName?.(shot.subjectRawName, shot.subjectMeshIndex);
+          onSelectSubjectByName?.(shot.subjectRawName, shot.subjectMeshIndex, shot.subjectLabel, shot.subjectKind || (isCharShot ? 'character' : ''));
         });
         bottomRow.appendChild(subjBtn);
       } else {
@@ -1569,7 +1896,31 @@ export function createStoryboardPanel(options) {
       actions.append(btnUpdate, btnUp, btnDown, btnDel);
       bottomRow.appendChild(actions);
 
-      right.append(titleRow, notesInput, bottomRow);
+      const movePromptBox = document.createElement('button');
+      movePromptBox.type = 'button';
+      movePromptBox.className = 'sb-move-prompt';
+      movePromptBox.title = `${movePromptText}\n点击复制运镜提示词`;
+      const movePromptLabel = document.createElement('span');
+      movePromptLabel.className = 'sb-move-prompt-tag';
+      movePromptLabel.textContent = '运镜词';
+      const movePromptSpan = document.createElement('span');
+      movePromptSpan.className = 'sb-move-prompt-text';
+      movePromptSpan.textContent = movePromptText;
+      movePromptBox.append(movePromptLabel, movePromptSpan);
+      movePromptBox.addEventListener('click', () => {
+        const txt = getCameraMovePrompt(shot.cameraMove);
+        if (!txt) return;
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(txt).then(
+            () => onToast?.(`已复制「${normalizeCameraMove(shot.cameraMove)}」运镜提示词`),
+            () => onToast?.('复制失败，请手动在导出图中查看')
+          );
+        } else {
+          onToast?.('当前环境不支持一键复制');
+        }
+      });
+
+      right.append(titleRow, notesInput, movePromptBox, bottomRow);
       row.append(left, right);
       elList.appendChild(row);
     });
@@ -1593,8 +1944,328 @@ export function createStoryboardPanel(options) {
     }
   }
 
+  function updateShotRowUI(shotId) {
+    const idx = shots.findIndex((s) => s.id === shotId);
+    if (idx < 0) return;
+    const shot = shots[idx];
+    const row = elList.querySelector(`[data-shot-id="${shot.id}"]`);
+    if (!row) return;
+    const metaEl = row.querySelector('.sb-lens-meta');
+    if (metaEl) {
+      const focalVal = Math.round(shot.camera?.focal || 24);
+      const modeVal = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+      const rollVal = Math.round(Number(shot.camera?.roll || 0));
+      const rollText = Math.abs(rollVal) >= 1 ? ` · ${rollVal > 0 ? '+' : ''}${rollVal}°` : '';
+      const perspMeta = getShotPerspectiveMeta(shot);
+      const perspTag = perspMeta ? ` · ${perspMeta.name}` : '';
+      const frameVal = shot.camera?.sensorFrameLabel || '';
+      metaEl.textContent = `${focalVal}mm · ${modeVal}${rollText}${perspTag}`;
+      metaEl.title = [
+        `${focalVal}mm`,
+        frameVal,
+        modeVal,
+        rollText ? rollText.slice(3) : '',
+        perspMeta ? `透视：${perspMeta.detailText}` : '',
+      ].filter(Boolean).join(' · ');
+    }
+    if (shot.thumbnail) {
+      const thumbBtn = row.querySelector('.sb-thumb-btn');
+      if (thumbBtn) {
+        let img = thumbBtn.querySelector('img');
+        if (!img) {
+          img = document.createElement('img');
+          img.alt = `镜${padIndex(idx)} ${shot.shotSize}`;
+          const fallback = thumbBtn.querySelector('.sb-thumb-fallback, .sb-thumb-placeholder');
+          if (fallback) fallback.remove();
+          thumbBtn.prepend(img);
+        } else {
+          img.alt = `镜${padIndex(idx)} ${shot.shotSize}`;
+        }
+        img.src = shot.thumbnail;
+      }
+    }
+    const selects = row.querySelectorAll('.sb-left-selects select');
+    if (selects[0] && shot.shotSize) selects[0].value = shot.shotSize;
+    const moveTrigger = row.querySelector('.sb-move-trigger');
+    if (moveTrigger && shot.cameraMove) {
+      const nm = normalizeCameraMove(shot.cameraMove);
+      const mt = moveTrigger.querySelector('.custom-select-trigger-text');
+      if (mt) mt.textContent = nm;
+      const np = getCameraMovePrompt(nm);
+      moveTrigger.title = np ? `运镜方式：${nm}\n${np}` : '运镜方式';
+      moveTrigger.setAttribute('aria-label', `选择运镜方式（当前：${nm}）`);
+      const promptEl = row.querySelector('.sb-move-prompt-text');
+      if (promptEl) {
+        promptEl.textContent = np;
+        promptEl.parentElement.title = `${np}\n点击复制运镜提示词`;
+      }
+    }
+  }
+
+  function syncExportModeUI() {
+    const isBoard = exportMode === 'storyboard';
+    if (elExportModeSel) elExportModeSel.value = exportMode;
+    if (elExportBtnLabel) elExportBtnLabel.textContent = '预览导出';
+    if (elExportBtn) {
+      elExportBtn.title = isBoard
+        ? '生成 2×2 视觉故事版长图预览与下载'
+        : '生成传统双栏分镜稿长图预览与下载';
+    }
+    if (elExportModeGroup) {
+      elExportModeGroup.querySelectorAll('[data-export-mode]').forEach((btn) => {
+        btn.classList.toggle('on', btn.dataset.exportMode === exportMode);
+      });
+    }
+    if (elExportTitle) {
+      elExportTitle.textContent = isBoard ? '故事版导出预览' : '分镜稿导出预览';
+    }
+    if (elExportHint) {
+      elExportHint.textContent = isBoard
+        ? '故事版画面排版（每页 4 格 2×2）：突出大画幅分镜图帧，附镜号、时长、景别、运镜、标题、画面说明与中文运镜提示词。'
+        : '传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明、对象标记与中文运镜提示词。';
+    }
+    if (elExportImg) {
+      elExportImg.alt = isBoard ? '故事版导出预览图' : '分镜稿导出预览图';
+    }
+  }
+
   function closeExportOverlay() {
     exportOverlay.classList.add('hidden');
+  }
+
+  function renderVisualStoryboardCanvas(pagesToRender, loadedImgs, totalPages, ctxInfo) {
+    const sheetW = 1440;
+    const marginX = 48;
+    const headerH = 104;
+    const pageFooterH = 46;
+    const pageGapH = 36;
+    const colGap = 28;
+    const rowGap = 24;
+    const cardW = Math.floor((sheetW - marginX * 2 - colGap) / 2);
+    const framePad = 14;
+    const imgW = cardW - framePad * 2;
+    const imgH = Math.round(imgW * 9 / 16);
+
+    const measureCanvas = document.createElement('canvas');
+    const mctx = measureCanvas.getContext('2d');
+    mctx.font = '400 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+
+    const cardMetaMap = new Map();
+    shots.forEach((shot, idx) => {
+      mctx.font = '400 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+      const wrapped = wrapTextLines(mctx, shot.notes, imgW - 4);
+      const maxLines = 4;
+      const lines = wrapped.slice(0, maxLines);
+      if (wrapped.length > maxLines && lines.length) {
+        const last = lines[maxLines - 1];
+        lines[maxLines - 1] = last.length > 1 ? `${last.slice(0, -1)}…` : '…';
+      }
+      const normMove = normalizeCameraMove(shot.cameraMove);
+      const moveInfo = getCameraMoveInfo(normMove);
+      const movePrompt = moveInfo?.prompt || '';
+      const perspMeta = getShotPerspectiveMeta(shot);
+      const perspLineH = perspMeta ? 26 : 0;
+      mctx.font = '400 12.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+      const promptLines = movePrompt ? wrapTextLines(mctx, movePrompt, imgW - 28) : [];
+      const promptBoxH = promptLines.length ? (26 + promptLines.length * 18 + 10) : 0;
+      const captionH = 26 + perspLineH + 30 + Math.max(1, lines.length) * 22 + (promptBoxH ? 12 + promptBoxH : 0) + 16;
+      cardMetaMap.set(idx, { lines, normMove, moveInfo, perspMeta, promptLines, promptBoxH, captionH });
+    });
+
+    const pageLayouts = pagesToRender.map((pg) => {
+      const rows = [];
+      for (let i = 0; i < pg.entries.length; i += 2) {
+        const rowEntries = pg.entries.slice(i, i + 2);
+        const maxCaptionH = Math.max(...rowEntries.map((en) => cardMetaMap.get(en.idx).captionH), 112);
+        const cardH = framePad + imgH + 12 + maxCaptionH;
+        rows.push({ entries: rowEntries, cardH });
+      }
+      const bodyH = rows.reduce((sum, r, ri) => sum + r.cardH + (ri > 0 ? rowGap : 0), 0);
+      const pageH = headerH + bodyH + 22 + pageFooterH;
+      return { ...pg, rows, pageH };
+    });
+
+    const totalH = pageLayouts.reduce((sum, p, i) => sum + p.pageH + (i > 0 ? pageGapH : 0), 0);
+    const out = document.createElement('canvas');
+    out.width = sheetW;
+    out.height = totalH;
+    const ctx = out.getContext('2d');
+
+    ctx.fillStyle = '#e6e2d8';
+    ctx.fillRect(0, 0, sheetW, totalH);
+
+    let pageTopY = 0;
+    pageLayouts.forEach((pg) => {
+      ctx.fillStyle = '#f8f7f3';
+      ctx.fillRect(0, pageTopY, sheetW, pg.pageH);
+
+      ctx.fillStyle = '#1e1e20';
+      ctx.font = '700 26px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('故事版 · 画面分镜板', marginX, pageTopY + 40);
+
+      const pagePerspNames = [...new Set(
+        pg.entries.map((en) => cardMetaMap.get(en.idx)?.perspMeta?.name).filter(Boolean)
+      )];
+      const perspHeaderTag = pagePerspNames.length ? `    ·    标准透视：${pagePerspNames.join(' / ')}` : '';
+      ctx.fillStyle = '#66645e';
+      ctx.font = '500 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+      const metaText = `场景模型：${ctxInfo.modelName || modelKey}    ·    第 ${pg.pageNumber}/${totalPages} 页（共 ${shots.length} 格 · 每页 ${PAGE_SIZE} 格）${perspHeaderTag}    ·    导出时间：${formatDateTime()}`;
+      ctx.fillText(fitCanvasText(ctx, metaText, sheetW - marginX * 2), marginX, pageTopY + 74);
+
+      // 分隔线
+      ctx.strokeStyle = '#cbc6ba';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(marginX, pageTopY + headerH - 8);
+      ctx.lineTo(sheetW - marginX, pageTopY + headerH - 8);
+      ctx.stroke();
+
+      let curY = pageTopY + headerH + 8;
+      pg.rows.forEach((rowObj) => {
+        rowObj.entries.forEach(({ shot, idx }, colIdx) => {
+          const cx = marginX + colIdx * (cardW + colGap);
+          const cy = curY;
+          const ch = rowObj.cardH;
+          const { lines, normMove, perspMeta, promptLines, promptBoxH } = cardMetaMap.get(idx);
+
+          // 卡片底板与边框
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(cx, cy, cardW, ch);
+          ctx.strokeStyle = '#c8c3b8';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(cx, cy, cardW, ch);
+
+          // 16:9 画面画框
+          const fx = cx + framePad;
+          const fy = cy + framePad;
+          ctx.fillStyle = '#141415';
+          ctx.fillRect(fx, fy, imgW, imgH);
+          const img = loadedImgs[idx];
+          if (img) {
+            const boxAspect = imgW / imgH;
+            const imgAspect = (img.naturalWidth || imgW) / Math.max(1, img.naturalHeight || imgH);
+            let dw = imgW, dh = imgH, dx = fx, dy = fy;
+            if (imgAspect > boxAspect) {
+              dh = Math.max(1, Math.round(imgW / imgAspect));
+              dy = fy + Math.round((imgH - dh) / 2);
+            } else if (imgAspect < boxAspect) {
+              dw = Math.max(1, Math.round(imgH * imgAspect));
+              dx = fx + Math.round((imgW - dw) / 2);
+            }
+            ctx.drawImage(img, dx, dy, dw, dh);
+          } else {
+            ctx.fillStyle = '#a0a0a0';
+            ctx.font = '500 16px "PingFang SC", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('无画面缩略图', fx + imgW / 2, fy + imgH / 2);
+            ctx.textAlign = 'left';
+          }
+          ctx.strokeStyle = '#2b2a28';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(fx, fy, imgW, imgH);
+
+          // 画框左上角镜号与右上角时长
+          ctx.fillStyle = 'rgba(20, 20, 22, 0.82)';
+          ctx.fillRect(fx + 10, fy + 10, 52, 26);
+          ctx.fillStyle = '#ff8326';
+          ctx.font = '700 15px ui-monospace, Menlo, Consolas, monospace';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'center';
+          ctx.fillText(padIndex(idx), fx + 36, fy + 23);
+
+          const durText = shot.duration || '3.0s';
+          ctx.fillStyle = 'rgba(20, 20, 22, 0.78)';
+          ctx.fillRect(fx + imgW - 66, fy + 10, 56, 24);
+          ctx.fillStyle = '#f2f2f2';
+          ctx.font = '500 12px ui-monospace, Menlo, Consolas, monospace';
+          ctx.fillText(durText, fx + imgW - 38, fy + 22);
+          ctx.textAlign = 'left';
+
+          // 参数行（景别 / 运镜 / 焦段 / 模式）
+          const textX = fx;
+          let ty = fy + imgH + 14;
+          const focalMm = Math.round(shot.camera?.focal || 24);
+          const modeName = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+          const aspectLabel = shot.camera?.lensAspect || ctxInfo.lensAspect || '16:9';
+          const rollDeg = Math.round(Number(shot.camera?.roll || 0));
+          const rollTag = Math.abs(rollDeg) >= 1 ? ` · ${rollDeg > 0 ? '+' : ''}${rollDeg}°` : '';
+          ctx.fillStyle = '#6c665d';
+          ctx.font = '500 13px "PingFang SC", "Microsoft YaHei", sans-serif';
+          ctx.textBaseline = 'top';
+          ctx.fillText(
+            fitCanvasText(ctx, `${shot.shotSize || '全景'} · ${normMove} · ${focalMm}mm${rollTag} · ${aspectLabel} · ${modeName}`, imgW),
+            textX,
+            ty
+          );
+
+          // 启用标准透视时显示透视参数条，未启用则不渲染
+          if (perspMeta) {
+            ty += 22;
+            ctx.fillStyle = '#f4efe7';
+            ctx.fillRect(textX, ty, imgW, 21);
+            ctx.fillStyle = '#d96b14';
+            ctx.fillRect(textX, ty, 3, 21);
+            ctx.fillStyle = '#8b4612';
+            ctx.font = '600 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+            ctx.fillText(
+              fitCanvasText(ctx, `标准透视：${perspMeta.detailText}`, imgW - 18),
+              textX + 10,
+              ty + 4
+            );
+            ty += 26;
+          } else {
+            ty += 24;
+          }
+
+          // 标题行
+          ctx.fillStyle = '#1b1a18';
+          ctx.font = '700 17px "PingFang SC", "Microsoft YaHei", sans-serif';
+          ctx.fillText(fitCanvasText(ctx, shot.title || `分镜 ${padIndex(idx)}`, imgW), textX, ty);
+
+          // 说明正文
+          ty += 28;
+          ctx.fillStyle = '#33302c';
+          ctx.font = '400 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+          lines.forEach((ln, li) => {
+            ctx.fillText(ln, textX, ty + li * 22);
+          });
+
+          // 中文运镜提示词区块
+          if (promptBoxH > 0) {
+            const py = ty + Math.max(1, lines.length) * 22 + 10;
+            ctx.fillStyle = '#f2efe8';
+            ctx.fillRect(textX, py, imgW, promptBoxH);
+            ctx.fillStyle = '#d96b14';
+            ctx.fillRect(textX, py, 3, promptBoxH);
+            ctx.fillStyle = '#9a4d12';
+            ctx.font = '600 11.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+            ctx.fillText(`运镜提示词 · ${normMove}`, textX + 12, py + 8);
+            ctx.fillStyle = '#47433c';
+            ctx.font = '400 12.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+            promptLines.forEach((pln, pi) => {
+              ctx.fillText(pln, textX + 12, py + 26 + pi * 18);
+            });
+          }
+        });
+
+        curY += rowObj.cardH + rowGap;
+      });
+
+      // 页脚
+      ctx.fillStyle = '#8b867d';
+      ctx.font = '400 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('由 GLB Studio 故事版导出', marginX, pageTopY + pg.pageH - pageFooterH / 2);
+      ctx.textAlign = 'right';
+      ctx.fillText(`第 ${pg.pageNumber} 页 / 共 ${totalPages} 页`, sheetW - marginX, pageTopY + pg.pageH - pageFooterH / 2);
+      ctx.textAlign = 'left';
+
+      pageTopY += pg.pageH + pageGapH;
+    });
+
+    return { canvas: out, sheetW, totalH };
   }
 
   async function renderStoryboardSheetPreview() {
@@ -1602,6 +2273,7 @@ export function createStoryboardPanel(options) {
       onToast?.('请先记下至少一个分镜');
       return;
     }
+    syncExportModeUI();
     const totalPages = getTotalPages();
     const ctxInfo = getContext?.() || {};
     const sheetW = 1440;
@@ -1642,185 +2314,251 @@ export function createStoryboardPanel(options) {
 
     const loadedImgs = await Promise.all(shots.map((s) => loadImageAsync(s.thumbnail)));
 
-    // 预测量每行高度，按每页 4 镜计算各分页高度
-    const measureCanvas = document.createElement('canvas');
-    const mctx = measureCanvas.getContext('2d');
-    mctx.font = '400 17px "PingFang SC", "Microsoft YaHei", sans-serif';
-    const rowMetaMap = new Map();
-    shots.forEach((shot, idx) => {
-      const lines = wrapTextLines(mctx, shot.notes, colRightW - 56);
-      const textBlockH = 56 + lines.length * 26 + 44;
-      const minLeftH = thumbH + 74;
-      const rowH = Math.max(minLeftH, textBlockH, 294);
-      rowMetaMap.set(idx, { lines, rowH });
-    });
+    let out;
+    let outW = sheetW;
+    let outH = 0;
 
-    const pageLayouts = pagesToRender.map((pg) => {
-      const rowsH = pg.entries.reduce((sum, entry) => sum + rowMetaMap.get(entry.idx).rowH, 0);
-      const pageH = headerH + colHeaderH + rowsH + pageFooterH;
-      return { ...pg, rowsH, pageH };
-    });
-
-    const totalH = pageLayouts.reduce((sum, p, i) => sum + p.pageH + (i > 0 ? pageGapH : 0), 0);
-
-    const out = document.createElement('canvas');
-    out.width = sheetW;
-    out.height = totalH;
-    const ctx = out.getContext('2d');
-
-    ctx.fillStyle = '#e6e2d8';
-    ctx.fillRect(0, 0, sheetW, totalH);
-
-    let pageTopY = 0;
-    pageLayouts.forEach((pg) => {
-      // 单页纸面底色
-      ctx.fillStyle = '#f8f7f3';
-      ctx.fillRect(0, pageTopY, sheetW, pg.pageH);
-
-      // 页眉标题栏
-      ctx.fillStyle = '#1e1e20';
-      ctx.font = '700 26px "PingFang SC", "Microsoft YaHei", sans-serif';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('分镜脚本 · 机位景别表', marginX, pageTopY + 40);
-
-      ctx.fillStyle = '#66645e';
-      ctx.font = '500 14px "PingFang SC", "Microsoft YaHei", sans-serif';
-      const metaText = `场景模型：${ctxInfo.modelName || modelKey}    ·    第 ${pg.pageNumber}/${totalPages} 页（共 ${shots.length} 镜 · 每页 ${PAGE_SIZE} 镜）    ·    导出时间：${formatDateTime()}`;
-      ctx.fillText(metaText, marginX, pageTopY + 74);
-
-      // 表格外框与表头
-      const tableX = marginX;
-      const tableY = pageTopY + headerH;
-      const tableW = sheetW - marginX * 2;
-      const tableH = colHeaderH + pg.rowsH;
-
-      ctx.fillStyle = '#eceae2';
-      ctx.fillRect(tableX, tableY, tableW, colHeaderH);
-
-      ctx.strokeStyle = '#c4bfb4';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(tableX, tableY, tableW, tableH);
-
-      ctx.fillStyle = '#33312d';
-      ctx.font = '600 14px "PingFang SC", "Microsoft YaHei", sans-serif';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('镜号', tableX + 24, tableY + colHeaderH / 2);
-      ctx.fillText('机位与景别参数', tableX + colNumW + 24, tableY + colHeaderH / 2);
-      ctx.fillText('画面内容与调度说明', tableX + colNumW + colLeftW + 24, tableY + colHeaderH / 2);
-
-      // 竖线分隔
-      ctx.beginPath();
-      ctx.moveTo(tableX + colNumW, tableY);
-      ctx.lineTo(tableX + colNumW, tableY + tableH);
-      ctx.moveTo(tableX + colNumW + colLeftW, tableY);
-      ctx.lineTo(tableX + colNumW + colLeftW, tableY + tableH);
-      ctx.moveTo(tableX, tableY + colHeaderH);
-      ctx.lineTo(tableX + tableW, tableY + colHeaderH);
-      ctx.stroke();
-
-      let curY = tableY + colHeaderH;
-      pg.entries.forEach(({ shot, idx }, localIdx) => {
-        const { lines, rowH } = rowMetaMap.get(idx);
-
-        if (localIdx % 2 === 1) {
-          ctx.fillStyle = '#f3f1eb';
-          ctx.fillRect(tableX + 1, curY + 1, tableW - 2, rowH - 2);
-        }
-
-        // 第 1 列：镜号与时长
-        ctx.fillStyle = '#d96b14';
-        ctx.font = '700 24px ui-monospace, Menlo, Consolas, monospace';
-        ctx.textBaseline = 'top';
-        ctx.fillText(padIndex(idx), tableX + 24, curY + 26);
-
-        ctx.fillStyle = '#6c6860';
-        ctx.font = '500 13px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(shot.duration || '3.0s', tableX + 24, curY + 62);
-
-        // 第 2 列：画面缩略图 + 景别/焦段参数
-        const lx = tableX + colNumW + 24;
-        const ly = curY + 18;
-        ctx.fillStyle = '#141415';
-        ctx.fillRect(lx, ly, thumbW, thumbH);
-        const img = loadedImgs[idx];
-        if (img) {
-          const boxAspect = thumbW / thumbH;
-          const imgAspect = (img.naturalWidth || thumbW) / Math.max(1, img.naturalHeight || thumbH);
-          let dw = thumbW, dh = thumbH, dx = lx, dy = ly;
-          if (imgAspect > boxAspect) {
-            dh = Math.max(1, Math.round(thumbW / imgAspect));
-            dy = ly + Math.round((thumbH - dh) / 2);
-          } else if (imgAspect < boxAspect) {
-            dw = Math.max(1, Math.round(thumbH * imgAspect));
-            dx = lx + Math.round((thumbW - dw) / 2);
-          }
-          ctx.drawImage(img, dx, dy, dw, dh);
-        } else {
-          ctx.fillStyle = '#a0a0a0';
-          ctx.font = '500 15px "PingFang SC", sans-serif';
-          ctx.fillText('无画面缩略图', lx + 148, ly + 102);
-        }
-        ctx.strokeStyle = '#b9b4a8';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(lx, ly, thumbW, thumbH);
-
-        const focalMm = Math.round(shot.camera?.focal || 24);
-        const modeName = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
-        const frameName = shot.camera?.sensorFrameLabel || '全画幅';
-        const aspectLabel = shot.camera?.lensAspect || ctxInfo.lensAspect || '16:9';
-        ctx.fillStyle = '#1f1e1c';
-        ctx.font = '600 15px "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.fillText(`景别：${shot.shotSize || '全景'}    运镜：${shot.cameraMove || '固定'}`, lx, ly + thumbH + 14);
-        ctx.fillStyle = '#66635c';
-        ctx.font = '400 13px ui-monospace, Menlo, Consolas, monospace';
-        ctx.fillText(`${focalMm}mm · ${frameName} · ${aspectLabel} · ${modeName}`, lx, ly + thumbH + 38);
-
-        // 第 3 列：标题、对象、内容说明
-        const rx = tableX + colNumW + colLeftW + 28;
-        const ry = curY + 22;
-
-        ctx.fillStyle = '#1b1a18';
-        ctx.font = '700 19px "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.fillText(shot.title || `分镜 ${padIndex(idx)}`, rx, ry);
-
-        ctx.fillStyle = '#756f66';
-        ctx.font = '500 13px "PingFang SC", "Microsoft YaHei", sans-serif';
-        const subjInfo = shot.subjectLabel ? `绑定对象：${shot.subjectLabel}` : '对象：整场景';
-        const clipInfo = shot.sceneState?.clipOn ? `    ·    剖切高度 ${shot.sceneState.clipHeight}%` : '';
-        ctx.fillText(`${subjInfo}${clipInfo}`, rx, ry + 30);
-
-        ctx.fillStyle = '#2d2b28';
-        ctx.font = '400 16px "PingFang SC", "Microsoft YaHei", sans-serif';
-        lines.forEach((ln, li) => {
-          ctx.fillText(ln, rx, ry + 64 + li * 26);
-        });
-
-        curY += rowH;
-        if (localIdx < pg.entries.length - 1) {
-          ctx.strokeStyle = '#d3cec4';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(tableX, curY);
-          ctx.lineTo(tableX + tableW, curY);
-          ctx.stroke();
-        }
+    if (exportMode === 'storyboard') {
+      const boardRes = renderVisualStoryboardCanvas(pagesToRender, loadedImgs, totalPages, ctxInfo);
+      out = boardRes.canvas;
+      outW = boardRes.sheetW;
+      outH = boardRes.totalH;
+    } else {
+      const measureCanvas = document.createElement('canvas');
+      const mctx = measureCanvas.getContext('2d');
+      mctx.font = '400 17px "PingFang SC", "Microsoft YaHei", sans-serif';
+      const rowMetaMap = new Map();
+      shots.forEach((shot, idx) => {
+        mctx.font = '400 16px "PingFang SC", "Microsoft YaHei", sans-serif';
+        const lines = wrapTextLines(mctx, shot.notes, colRightW - 56);
+        const normMove = normalizeCameraMove(shot.cameraMove);
+        const movePrompt = getCameraMovePrompt(normMove);
+        const perspMeta = getShotPerspectiveMeta(shot);
+        mctx.font = '400 13.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+        const promptLines = movePrompt ? wrapTextLines(mctx, movePrompt, colRightW - 84) : [];
+        const promptBoxH = promptLines.length ? (28 + promptLines.length * 20 + 12) : 0;
+        const textBlockH = 22 + 64 + Math.max(1, lines.length) * 26 + (promptBoxH ? 16 + promptBoxH : 0) + 26;
+        const minLeftH = thumbH + (perspMeta ? 104 : 78);
+        const rowH = Math.max(minLeftH, textBlockH, 300);
+        rowMetaMap.set(idx, { lines, normMove, perspMeta, promptLines, promptBoxH, rowH });
       });
 
-      // 页脚（显示当前页码与总页数）
-      ctx.fillStyle = '#8b867d';
-      ctx.font = '400 12px "PingFang SC", "Microsoft YaHei", sans-serif';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('由 GLB Studio 分镜层导出', marginX, pageTopY + pg.pageH - pageFooterH / 2);
-      ctx.textAlign = 'right';
-      ctx.fillText(`第 ${pg.pageNumber} 页 / 共 ${totalPages} 页`, sheetW - marginX, pageTopY + pg.pageH - pageFooterH / 2);
-      ctx.textAlign = 'left';
+      const pageLayouts = pagesToRender.map((pg) => {
+        const rowsH = pg.entries.reduce((sum, entry) => sum + rowMetaMap.get(entry.idx).rowH, 0);
+        const pageH = headerH + colHeaderH + rowsH + pageFooterH;
+        return { ...pg, rowsH, pageH };
+      });
 
-      pageTopY += pg.pageH + pageGapH;
-    });
+      outH = pageLayouts.reduce((sum, p, i) => sum + p.pageH + (i > 0 ? pageGapH : 0), 0);
+
+      out = document.createElement('canvas');
+      out.width = sheetW;
+      out.height = outH;
+      const ctx = out.getContext('2d');
+
+      ctx.fillStyle = '#e6e2d8';
+      ctx.fillRect(0, 0, sheetW, outH);
+
+      let pageTopY = 0;
+      pageLayouts.forEach((pg) => {
+        // 单页纸面底色
+        ctx.fillStyle = '#f8f7f3';
+        ctx.fillRect(0, pageTopY, sheetW, pg.pageH);
+
+        // 页眉标题栏
+        ctx.fillStyle = '#1e1e20';
+        ctx.font = '700 26px "PingFang SC", "Microsoft YaHei", sans-serif';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('分镜脚本 · 机位景别表', marginX, pageTopY + 40);
+
+        const pagePerspNames = [...new Set(
+          pg.entries.map((en) => rowMetaMap.get(en.idx)?.perspMeta?.name).filter(Boolean)
+        )];
+        const perspHeaderTag = pagePerspNames.length ? `    ·    标准透视：${pagePerspNames.join(' / ')}` : '';
+        ctx.fillStyle = '#66645e';
+        ctx.font = '500 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+        const metaText = `场景模型：${ctxInfo.modelName || modelKey}    ·    第 ${pg.pageNumber}/${totalPages} 页（共 ${shots.length} 镜 · 每页 ${PAGE_SIZE} 镜）${perspHeaderTag}    ·    导出时间：${formatDateTime()}`;
+        ctx.fillText(fitCanvasText(ctx, metaText, sheetW - marginX * 2), marginX, pageTopY + 74);
+
+        // 表格外框与表头
+        const tableX = marginX;
+        const tableY = pageTopY + headerH;
+        const tableW = sheetW - marginX * 2;
+        const tableH = colHeaderH + pg.rowsH;
+
+        ctx.fillStyle = '#eceae2';
+        ctx.fillRect(tableX, tableY, tableW, colHeaderH);
+
+        ctx.strokeStyle = '#c4bfb4';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(tableX, tableY, tableW, tableH);
+
+        ctx.fillStyle = '#33312d';
+        ctx.font = '600 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('镜号', tableX + 24, tableY + colHeaderH / 2);
+        ctx.fillText('机位与景别参数', tableX + colNumW + 24, tableY + colHeaderH / 2);
+        ctx.fillText('画面内容与调度说明', tableX + colNumW + colLeftW + 24, tableY + colHeaderH / 2);
+
+        // 竖线分隔
+        ctx.beginPath();
+        ctx.moveTo(tableX + colNumW, tableY);
+        ctx.lineTo(tableX + colNumW, tableY + tableH);
+        ctx.moveTo(tableX + colNumW + colLeftW, tableY);
+        ctx.lineTo(tableX + colNumW + colLeftW, tableY + tableH);
+        ctx.moveTo(tableX, tableY + colHeaderH);
+        ctx.lineTo(tableX + tableW, tableY + colHeaderH);
+        ctx.stroke();
+
+        let curY = tableY + colHeaderH;
+        pg.entries.forEach(({ shot, idx }, localIdx) => {
+          const { lines, normMove, perspMeta, promptLines, promptBoxH, rowH } = rowMetaMap.get(idx);
+
+          if (localIdx % 2 === 1) {
+            ctx.fillStyle = '#f3f1eb';
+            ctx.fillRect(tableX + 1, curY + 1, tableW - 2, rowH - 2);
+          }
+
+          // 第 1 列：镜号与时长
+          ctx.fillStyle = '#d96b14';
+          ctx.font = '700 24px ui-monospace, Menlo, Consolas, monospace';
+          ctx.textBaseline = 'top';
+          ctx.fillText(padIndex(idx), tableX + 24, curY + 26);
+
+          ctx.fillStyle = '#6c6860';
+          ctx.font = '500 13px ui-monospace, Menlo, Consolas, monospace';
+          ctx.fillText(shot.duration || '3.0s', tableX + 24, curY + 62);
+
+          // 第 2 列：画面缩略图 + 景别/焦段参数
+          const lx = tableX + colNumW + 24;
+          const ly = curY + 18;
+          ctx.fillStyle = '#141415';
+          ctx.fillRect(lx, ly, thumbW, thumbH);
+          const img = loadedImgs[idx];
+          if (img) {
+            const boxAspect = thumbW / thumbH;
+            const imgAspect = (img.naturalWidth || thumbW) / Math.max(1, img.naturalHeight || thumbH);
+            let dw = thumbW, dh = thumbH, dx = lx, dy = ly;
+            if (imgAspect > boxAspect) {
+              dh = Math.max(1, Math.round(thumbW / imgAspect));
+              dy = ly + Math.round((thumbH - dh) / 2);
+            } else if (imgAspect < boxAspect) {
+              dw = Math.max(1, Math.round(thumbH * imgAspect));
+              dx = lx + Math.round((thumbW - dw) / 2);
+            }
+            ctx.drawImage(img, dx, dy, dw, dh);
+          } else {
+            ctx.fillStyle = '#a0a0a0';
+            ctx.font = '500 15px "PingFang SC", sans-serif';
+            ctx.fillText('无画面缩略图', lx + 148, ly + 102);
+          }
+          ctx.strokeStyle = '#b9b4a8';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(lx, ly, thumbW, thumbH);
+
+          const focalMm = Math.round(shot.camera?.focal || 24);
+          const modeName = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
+          const frameName = shot.camera?.sensorFrameLabel || '全画幅';
+          const aspectLabel = shot.camera?.lensAspect || ctxInfo.lensAspect || '16:9';
+          const rollDeg = Math.round(Number(shot.camera?.roll || 0));
+          const rollTag = Math.abs(rollDeg) >= 1 ? ` · ${rollDeg > 0 ? '+' : ''}${rollDeg}°` : '';
+          ctx.fillStyle = '#1f1e1c';
+          ctx.font = '600 14.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+          ctx.fillText(`景别：${shot.shotSize || '全景'}`, lx, ly + thumbH + 14);
+          ctx.fillStyle = '#47433c';
+          ctx.font = '500 13.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+          ctx.fillText(fitCanvasText(ctx, `运镜：${normMove}`, thumbW - 122), lx + 122, ly + thumbH + 14);
+          ctx.fillStyle = '#66635c';
+          ctx.font = '400 13px ui-monospace, Menlo, Consolas, monospace';
+          ctx.fillText(
+            fitCanvasText(ctx, `${focalMm}mm${rollTag} · ${frameName} · ${aspectLabel} · ${modeName}`, thumbW),
+            lx,
+            ly + thumbH + 38
+          );
+
+          if (perspMeta) {
+            const pBarY = ly + thumbH + 62;
+            ctx.fillStyle = '#f2efe8';
+            ctx.fillRect(lx, pBarY, thumbW, 22);
+            ctx.fillStyle = '#d96b14';
+            ctx.fillRect(lx, pBarY, 3, 22);
+            ctx.fillStyle = '#8b4612';
+            ctx.font = '600 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+            ctx.fillText(
+              fitCanvasText(ctx, `透视：${perspMeta.detailText}`, thumbW - 16),
+              lx + 10,
+              pBarY + 5
+            );
+          }
+
+          // 第 3 列：标题、对象、内容说明
+          const rx = tableX + colNumW + colLeftW + 28;
+          const ry = curY + 22;
+
+          ctx.fillStyle = '#1b1a18';
+          ctx.font = '700 19px "PingFang SC", "Microsoft YaHei", sans-serif';
+          ctx.fillText(shot.title || `分镜 ${padIndex(idx)}`, rx, ry);
+
+          ctx.fillStyle = '#756f66';
+          ctx.font = '500 13px "PingFang SC", "Microsoft YaHei", sans-serif';
+          const isCharSubj = shot.subjectKind === 'character'
+            || /^(prop_character_|agent_character_)/.test(shot.subjectRawName || '');
+          const subjInfo = shot.subjectLabel
+            ? `${isCharSubj ? '绑定人物' : '绑定对象'}：${shot.subjectLabel}`
+            : '对象：整场景';
+          const clipInfo = shot.sceneState?.clipOn ? `    ·    剖切高度 ${shot.sceneState.clipHeight}%` : '';
+          ctx.fillText(`${subjInfo}${clipInfo}`, rx, ry + 30);
+
+          ctx.fillStyle = '#2d2b28';
+          ctx.font = '400 16px "PingFang SC", "Microsoft YaHei", sans-serif';
+          lines.forEach((ln, li) => {
+            ctx.fillText(ln, rx, ry + 64 + li * 26);
+          });
+
+          if (promptBoxH > 0) {
+            const boxW = colRightW - 56;
+            const py = ry + 64 + Math.max(1, lines.length) * 26 + 16;
+            ctx.fillStyle = '#f2efe8';
+            ctx.fillRect(rx, py, boxW, promptBoxH);
+            ctx.fillStyle = '#d96b14';
+            ctx.fillRect(rx, py, 3.5, promptBoxH);
+            ctx.fillStyle = '#9a4d12';
+            ctx.font = '600 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+            ctx.fillText(`运镜提示词 · ${normMove}`, rx + 14, py + 9);
+            ctx.fillStyle = '#47433c';
+            ctx.font = '400 13.5px "PingFang SC", "Microsoft YaHei", sans-serif';
+            promptLines.forEach((pln, pi) => {
+              ctx.fillText(pln, rx + 14, py + 28 + pi * 20);
+            });
+          }
+
+          curY += rowH;
+          if (localIdx < pg.entries.length - 1) {
+            ctx.strokeStyle = '#d3cec4';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(tableX, curY);
+            ctx.lineTo(tableX + tableW, curY);
+            ctx.stroke();
+          }
+        });
+
+        // 页脚（显示当前页码与总页数）
+        ctx.fillStyle = '#8b867d';
+        ctx.font = '400 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('由 GLB Studio 分镜层导出', marginX, pageTopY + pg.pageH - pageFooterH / 2);
+        ctx.textAlign = 'right';
+        ctx.fillText(`第 ${pg.pageNumber} 页 / 共 ${totalPages} 页`, sheetW - marginX, pageTopY + pg.pageH - pageFooterH / 2);
+        ctx.textAlign = 'left';
+
+        pageTopY += pg.pageH + pageGapH;
+      });
+    }
 
     out.toBlob((blob) => {
       if (!blob) {
-        onToast?.('生成分镜稿图片失败');
+        onToast?.(exportMode === 'storyboard' ? '生成故事版图片失败' : '生成分镜稿图片失败');
         return;
       }
       exportBlob = blob;
@@ -1828,14 +2566,17 @@ export function createStoryboardPanel(options) {
       exportUrl = URL.createObjectURL(blob);
       elExportImg.src = exportUrl;
       const scopeDesc = exportScope === 'page'
-        ? `第 ${currentPage + 1}/${totalPages} 页 · ${pageLayouts[0].entries.length} 镜`
-        : `共 ${totalPages} 页 · ${shots.length} 镜`;
-      elExportMeta.textContent = `${sheetW} × ${totalH} px · ${scopeDesc}`;
+        ? `第 ${currentPage + 1}/${totalPages} 页 · ${pagesToRender[0].entries.length} ${exportMode === 'storyboard' ? '格' : '镜'}`
+        : `共 ${totalPages} 页 · ${shots.length} ${exportMode === 'storyboard' ? '格' : '镜'}`;
+      elExportMeta.textContent = `${outW} × ${outH} px · ${scopeDesc}`;
       exportOverlay.classList.remove('hidden');
     }, 'image/png');
   }
 
-  function openStoryboardSheetPreview() {
+  function openStoryboardSheetPreview(modeOverride = null) {
+    if (modeOverride === 'sheet' || modeOverride === 'storyboard') {
+      exportMode = modeOverride;
+    }
     exportScope = 'all';
     return renderStoryboardSheetPreview();
   }
@@ -1845,10 +2586,11 @@ export function createStoryboardPanel(options) {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(exportBlob);
     const base = (modelKey.replace(/\.(glb|gltf)$/i, '') || 'storyboard').replace(/[\\/:*?"<>|]/g, '_');
-    a.download = `${base}-storyboard-${Date.now()}.png`;
+    const suffix = exportMode === 'storyboard' ? 'storyboard-board' : 'storyboard-sheet';
+    a.download = `${base}-${suffix}-${Date.now()}.png`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    onToast?.('已下载分镜稿 PNG');
+    onToast?.(exportMode === 'storyboard' ? '已下载故事版 PNG' : '已下载分镜稿 PNG');
   }
 
   /* ---------- 9. 一键导出所有已保存分镜 JSON / 导入 ---------- */
@@ -2130,7 +2872,13 @@ export function createStoryboardPanel(options) {
   });
   elPrevPageBtn.addEventListener('click', () => goToPage(currentPage - 1));
   elNextPageBtn.addEventListener('click', () => goToPage(currentPage + 1));
-  elExportBtn.addEventListener('click', openStoryboardSheetPreview);
+  bindPageDropTarget(elPrevPageBtn, () => currentPage - 1);
+  bindPageDropTarget(elNextPageBtn, () => currentPage + 1);
+  elExportModeSel?.addEventListener('change', () => {
+    exportMode = elExportModeSel.value === 'storyboard' ? 'storyboard' : 'sheet';
+    syncExportModeUI();
+  });
+  elExportBtn.addEventListener('click', () => openStoryboardSheetPreview());
   elExportJsonBtn.addEventListener('click', exportJson);
   elImportJsonBtn.addEventListener('click', () => importInput.click());
   importInput.addEventListener('change', (e) => {
@@ -2149,6 +2897,16 @@ export function createStoryboardPanel(options) {
     onToast?.('已清空当前模型分镜');
   });
 
+  elExportModeGroup?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-export-mode]');
+    if (!btn) return;
+    const nextMode = btn.dataset.exportMode === 'storyboard' ? 'storyboard' : 'sheet';
+    if (nextMode === exportMode) return;
+    exportMode = nextMode;
+    syncExportModeUI();
+    renderStoryboardSheetPreview();
+  });
+
   elExportScopeGroup.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-scope]');
     if (!btn) return;
@@ -2164,6 +2922,7 @@ export function createStoryboardPanel(options) {
     if (e.target === exportOverlay) closeExportOverlay();
   });
 
+  syncExportModeUI();
   syncPropCardUI();
   renderList();
   refreshContextStrip();
@@ -2232,9 +2991,17 @@ export function createStoryboardPanel(options) {
           const focalVal = Math.round(shot.camera?.focal || 24);
           const modeVal = shot.camera?.camMode === 'fly' ? '漫游' : '轨道';
           const rollText = Math.abs(cleanRoll) >= 1 ? ` · ${cleanRoll > 0 ? '+' : ''}${cleanRoll}°` : '';
+          const perspMeta = getShotPerspectiveMeta(shot);
+          const perspTag = perspMeta ? ` · ${perspMeta.name}` : '';
           const frameVal = shot.camera?.sensorFrameLabel || '';
-          metaEl.textContent = `${focalVal}mm · ${modeVal}${rollText}`;
-          metaEl.title = frameVal ? `${focalVal}mm · ${frameVal} · ${modeVal}${rollText}` : metaEl.textContent;
+          metaEl.textContent = `${focalVal}mm · ${modeVal}${rollText}${perspTag}`;
+          metaEl.title = [
+            `${focalVal}mm`,
+            frameVal,
+            modeVal,
+            rollText ? rollText.slice(3) : '',
+            perspMeta ? `透视：${perspMeta.detailText}` : '',
+          ].filter(Boolean).join(' · ');
         }
         if (thumbnail) {
           const thumbBtn = row.querySelector('.sb-thumb-btn');
@@ -2266,7 +3033,13 @@ export function createStoryboardPanel(options) {
     activateShot,
     stopPlayback,
     refreshContextStrip,
+    updateShotRowUI,
     openStoryboardSheetPreview,
+    getExportMode: () => exportMode,
+    setExportMode: (mode) => {
+      exportMode = mode === 'storyboard' ? 'storyboard' : 'sheet';
+      syncExportModeUI();
+    },
     dispose() {
       activeDragCleanup?.();
       stopPlayback();

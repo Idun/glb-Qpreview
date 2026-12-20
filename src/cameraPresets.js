@@ -30,6 +30,7 @@ export const DIRECTOR_CAM_PRESETS = {
   birds_eye:       { label: '鸟瞰',     dir: [0.58, 0.92, -0.58],  pad: 0.38,  mode: 'orbit' },
   iso45:           { label: '侧俯45°',  dir: [0.72, 0.52, 0.55],   pad: 0.12,  mode: 'orbit' },
   eye_level:       { label: '平视',     dir: [0.18, 0.01, -0.98],  pad: 0.10,  mode: 'orbit' },
+  dutch_angle:     { label: '荷兰角',   dir: [-0.46, 0.08, -0.88], pad: 0.06,  mode: 'orbit', roll: 15 },
 };
 
 export const ALL_CAM_PRESETS = {
@@ -54,6 +55,7 @@ export const CAM_PICKER_GROUPS = [
       'front_shot', 'over_shoulder',
       'low_angle', 'birds_eye',
       'iso45', 'eye_level',
+      'dutch_angle',
     ],
   },
 ];

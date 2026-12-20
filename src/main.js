@@ -24,6 +24,14 @@ import { createArticulatedDollMesh, DOLL_POSE_PRESETS, DOLL_JOINT_DEFS } from '.
 import { createJointRotationGizmo } from './jointGizmo.js';
 import { createSelectionOutline } from './selectionOutline.js';
 import { ALL_CAM_PRESETS, computeFramingPoseForBounds, computeInsidePoseForBounds, computePresetPoseForBounds } from './cameraPresets.js';
+import { isStaticCameraMove, normalizeCameraMove } from './cameraMoves.js';
+import {
+  PERSPECTIVE_GROUPS,
+  PERSPECTIVE_MAP,
+  renderPerspectiveGuideOverlay,
+  clearPerspectiveGuideOverlay,
+} from './perspectiveLibrary.js';
+import { openCustomSelectMenu, closeCustomSelectMenu } from './customSelect.js';
 import { SKY_PRESETS, createWeatherSystem } from './weatherSystem.js';
 import {
   createSceneCollisionWorld,
@@ -2175,6 +2183,7 @@ function buildAgents(n) {
     ai.anchorX = g.position.x;
     ai.anchorZ = g.position.z;
     g.rotation.y = Math.atan2(cx - g.position.x, cz - g.position.z);
+    g.name = `agent_character_${i + 1}`;
     g.userData.isWalkingAgent = true;
     g.userData.agentLabel = `走动人物 ${i + 1}`;
     g.traverse((o) => {
@@ -3296,6 +3305,63 @@ function getDirectorTargetFramingInfo(mode, obj) {
   };
 }
 
+function listDirectorTargets(mode) {
+  const results = [];
+  if (mode === 'character') {
+    for (const prop of propSystem.items) {
+      if (!isObjectAttachedToScene(prop) || !isNodeVisible(prop)) continue;
+      const label = prop.userData?.propLabel || prop.name || '人物模型';
+      results.push({
+        object: prop,
+        label,
+        rawName: prop.name || '',
+        category: '人物模型',
+      });
+    }
+    for (const agent of agentSystem.items) {
+      if (!isObjectAttachedToScene(agent) || !isNodeVisible(agent)) continue;
+      const label = agent.userData?.agentLabel || '走动人物';
+      results.push({
+        object: agent,
+        label,
+        rawName: agent.name || '',
+        category: '走动人物',
+      });
+    }
+    return results;
+  }
+
+  if (mode === 'object' && modelRoot) {
+    const meshes = [];
+    const nameCounts = new Map();
+    modelRoot.traverse((o) => {
+      if (!o.isMesh || !isNodeVisible(o)) return;
+      const raw = o.name || '(未命名)';
+      meshes.push({ obj: o, raw });
+      nameCounts.set(raw, (nameCounts.get(raw) || 0) + 1);
+    });
+    const seenCounts = new Map();
+    for (const { obj, raw } of meshes) {
+      const total = nameCounts.get(raw) || 1;
+      const dupIdx = seenCounts.get(raw) || 0;
+      seenCounts.set(raw, dupIdx + 1);
+      const key = layerKeyOf(raw);
+      results.push({
+        object: obj,
+        label: prettyNodeName(raw, dupIdx, total),
+        rawName: raw,
+        category: LAYER_LABELS[key] || '其他',
+      });
+    }
+    results.sort((a, b) => {
+      const catCmp = a.category.localeCompare(b.category, 'zh');
+      if (catCmp !== 0) return catCmp;
+      return a.label.localeCompare(b.label, 'zh', { numeric: true });
+    });
+  }
+  return results;
+}
+
 function computePresetPose(key, aspect = camera.aspect, fovDeg = camera.fov, options = null) {
   const params = (aspect === camera.aspect && fovDeg === camera.fov)
     ? getFramingProjectionParams(aspect, fovDeg)
@@ -3492,11 +3558,34 @@ function getMeshIndexOf(target) {
   return found;
 }
 
-function findMeshByNameOrIndex(rawName, meshIndex = -1) {
-  if (rawName && rawName.startsWith('prop_character_')) {
-    const propHit = propSystem.items.find((p) => p.name === rawName);
-    if (propHit) return propHit;
+function findMeshByNameOrIndex(rawName, meshIndex = -1, options = null) {
+  const hintLabel = typeof options?.label === 'string' ? options.label.trim() : '';
+  const hintKind = options?.kind || '';
+
+  // 1. 优先匹配手动摆放的人物模型
+  if ((rawName && rawName.startsWith('prop_character_')) || hintKind === 'character') {
+    if (rawName) {
+      const byName = propSystem.items.find((p) => p.name === rawName);
+      if (byName) return byName;
+    }
+    if (hintLabel) {
+      const byLabel = propSystem.items.find((p) => (p.userData?.propLabel || '') === hintLabel);
+      if (byLabel) return byLabel;
+    }
   }
+
+  // 2. 匹配场景中的走动人物
+  if ((rawName && rawName.startsWith('agent_character_')) || hintKind === 'character') {
+    if (rawName) {
+      const agentByName = agentSystem.items.find((a) => a.name === rawName);
+      if (agentByName) return agentByName;
+    }
+    if (hintLabel) {
+      const agentByLabel = agentSystem.items.find((a) => (a.userData?.agentLabel || '') === hintLabel);
+      if (agentByLabel) return agentByLabel;
+    }
+  }
+
   if (!modelRoot) return null;
   let idx = 0;
   let byIndex = null;
@@ -3605,7 +3694,7 @@ function captureCleanThumbnail(thumbW = 320, thumbH = 180) {
   } finally {
     transformHelper.visible = savedTransformVis;
     jointGizmo?.setSuppressed(false);
-    selectionOutline.setSuppressed(state.cleanPreview);
+    selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
     renderFrame();
   }
   return dataUrl;
@@ -3624,8 +3713,11 @@ function inferCurrentShotSize() {
     : modelBounds;
   if (!targetBounds || targetBounds.isEmpty()) return '全景';
 
+  if (Math.abs(state.camRoll) >= 8) return '荷兰角';
+
   const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-  if (fwd.y < -0.78) return '俯视';
+  if (fwd.y < -0.88) return '顶拍';
+  if (fwd.y < -0.68) return '鸟瞰';
 
   const center = targetBounds.getCenter(new THREE.Vector3());
   const size = targetBounds.getSize(new THREE.Vector3());
@@ -3634,16 +3726,18 @@ function inferCurrentShotSize() {
   const span = Math.max(size.y, size.length() * 0.55);
   const ratio = span / Math.max(vH, 1e-4);
 
-  if (ratio < 0.34) return '大远景';
   if (ratio < 0.58) return '远景';
   if (ratio < 0.92) return '全景';
   if (ratio < 1.38) return '中景';
   if (ratio < 2.15) return '近景';
-  return '特写';
+  if (ratio < 3.10) return '特写';
+  return '大特写';
 }
 
 function frameTargetWithShotSize(shotKey) {
   cancelCameraTransition();
+  cancelStoryboardMove();
+  clearScopedPerspectiveIfActive();
   const preset = ALL_CAM_PRESETS[shotKey];
   if (!preset) return;
   let targetBounds = modelBounds;
@@ -3653,7 +3747,7 @@ function frameTargetWithShotSize(shotKey) {
     const objBox = new THREE.Box3().setFromObject(selectedObject);
     if (!objBox.isEmpty()) {
       targetBounds = objBox;
-      label = prettyNodeName(selectedObject.name || '(未命名)', 0, 1);
+      label = getDirectorTargetLabel(selectedObject) || '(未命名)';
     }
   }
   if (!targetBounds || targetBounds.isEmpty()) {
@@ -3691,11 +3785,15 @@ function frameTargetWithShotSize(shotKey) {
 
 function applyCamera(key, { rollOverride = null, preserveSlotId = null, fromStoryboard = false, framingOverride = null } = {}) {
   cancelCameraTransition();
+  cancelStoryboardMove();
   const p = CAM_PRESETS[key];
   if (!p) return;
   const targetRoll = rollOverride != null ? normalizeRollDeg(rollOverride) : normalizeRollDeg(p.roll ?? 0);
   if (!fromStoryboard) {
     storyboardPanel?.clearActiveShot?.();
+    if (preserveSlotId == null) {
+      clearScopedPerspectiveIfActive();
+    }
   }
   state.camRoll = targetRoll;
   if (framingOverride && framingOverride.valid && framingOverride.bounds) {
@@ -3794,6 +3892,7 @@ function setAutoOrbit(on, { silent = false } = {}) {
   syncAutoOrbitUI();
 
   if (next) {
+    cancelStoryboardMove();
     if (state.camMode !== 'orbit') {
       const center = modelBounds && !modelBounds.isEmpty()
         ? modelBounds.getCenter(new THREE.Vector3())
@@ -3851,11 +3950,497 @@ function setCamMode(mode) {
   storyboardPanel?.refreshContextStrip();
 }
 
-/* ---------- 分镜机位平滑过渡（Lerp） ---------- */
+/* ---------- 分镜机位平滑过渡（Lerp）与运镜控制器 ---------- */
 let cameraTransition = null;
+let storyboardMoveAnim = null;
 
 function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function easeInOutSine(t) {
+  return -(Math.cos(Math.PI * t) - 1) / 2;
+}
+
+const SHOT_SIZE_CONFIG = {
+  // 与左侧「常用景别与机位」一一对应（含荷兰角）
+  '远景':     { key: 'long_shot',       pad: 0.85,  targetYRatio: 0,    mode: 'orbit' },
+  '全景':     { key: 'full_shot',       pad: 0.22,  targetYRatio: 0,    mode: 'orbit' },
+  '中景':     { key: 'medium_shot',     pad: -0.22, targetYRatio: 0.05, mode: 'orbit' },
+  '近景':     { key: 'close_shot',      pad: -0.45, targetYRatio: 0.12, mode: 'orbit' },
+  '特写':     { key: 'closeup',         pad: -0.62, targetYRatio: 0.18, mode: 'orbit' },
+  '大特写':   { key: 'extreme_closeup', pad: -0.76, targetYRatio: 0.22, mode: 'orbit' },
+  '俯拍':     { key: 'high_angle',      fixedDir: [0.22, 0.78, -0.58],  pad: 0.14,  targetYRatio: 0,    mode: 'orbit' },
+  '顶拍':     { key: 'top_down',        fixedDir: [0, 1, 0.0001],       pad: 0.06,  targetYRatio: 0,    mode: 'orbit', roll: 0 },
+  '侧拍':     { key: 'side_shot',       fixedDir: [-1, 0.10, 0.05],     pad: 0.12,  targetYRatio: 0,    mode: 'orbit' },
+  '反打':     { key: 'reverse_shot',    fixedDir: [0.25, 0.12, 0.96],   pad: 0.05,  targetYRatio: 0,    mode: 'orbit' },
+  '正面':     { key: 'front_shot',      fixedDir: [0, 0.08, -1],        pad: 0.08,  targetYRatio: 0,    mode: 'orbit' },
+  '过肩':     { key: 'over_shoulder',   fixedDir: [-0.52, 0.22, 0.82],  pad: -0.18, targetYRatio: 0.10, mode: 'orbit' },
+  '低角度':   { key: 'low_angle',       fixedDir: [0.26, -0.22, -0.94], pad: 0.14,  targetYRatio: 0.12, mode: 'orbit' },
+  '鸟瞰':     { key: 'birds_eye',       fixedDir: [0.58, 0.92, -0.58],  pad: 0.38,  targetYRatio: 0,    mode: 'orbit', roll: 0 },
+  '侧俯45°':  { key: 'iso45',           fixedDir: [0.72, 0.52, 0.55],   pad: 0.12,  targetYRatio: 0,    mode: 'orbit' },
+  '平视':     { key: 'eye_level',       fixedDir: [0.18, 0.01, -0.98],  pad: 0.10,  targetYRatio: 0,    mode: 'orbit', roll: 0 },
+  '荷兰角':   { key: 'dutch_angle',     fixedDir: [-0.46, 0.08, -0.88], pad: 0.06,  targetYRatio: 0,    mode: 'orbit', roll: 15 },
+  // 兼容旧版存档名称
+  '大远景':   { key: 'long_shot',       pad: 1.55,  targetYRatio: 0,    mode: 'orbit' },
+  '中近景':   { key: 'close_shot',      pad: -0.34, targetYRatio: 0.09, mode: 'orbit' },
+  '俯视':     { key: 'top',             fixedDir: [0, 1, 0.0001],       pad: 0.10,  targetYRatio: 0,    mode: 'orbit', roll: 0 },
+  '入内':     { key: 'inside',          mode: 'fly' },
+};
+
+function parseShotDurationMs(durStr) {
+  const n = parseFloat(String(durStr || '3.0s'));
+  return Number.isFinite(n) && n > 0 ? Math.max(1200, Math.round(n * 1000)) : 3000;
+}
+
+function resolveShotTargetBounds(shot) {
+  let obj = null;
+  if (
+    shot?.subjectRawName
+    || shot?.subjectLabel
+    || (typeof shot?.subjectMeshIndex === 'number' && shot.subjectMeshIndex >= 0)
+  ) {
+    obj = findMeshByNameOrIndex(shot.subjectRawName, shot.subjectMeshIndex, {
+      label: shot.subjectLabel,
+      kind: shot.subjectKind,
+    });
+  }
+  if (!obj && selectedObject) {
+    obj = selectedObject;
+  }
+  if (obj) {
+    obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj);
+    if (!box.isEmpty()) {
+      return {
+        bounds: box,
+        object: obj,
+        isTargetObject: true,
+        kind: classifyDirectorTarget(obj) || 'object',
+        label: getDirectorTargetLabel(obj) || '(未命名)',
+      };
+    }
+  }
+  if (modelBounds && !modelBounds.isEmpty()) {
+    return {
+      bounds: modelBounds.clone(),
+      object: null,
+      isTargetObject: false,
+      kind: '',
+      label: '整场景',
+    };
+  }
+  return null;
+}
+
+function computeShotSizeFramingPose(shot) {
+  const cfg = SHOT_SIZE_CONFIG[shot?.shotSize] || SHOT_SIZE_CONFIG['全景'];
+  const targetInfo = resolveShotTargetBounds(shot);
+  if (!targetInfo) return null;
+
+  const { bounds, object, isTargetObject, label } = targetInfo;
+  const sensorFrameKey = shot?.camera?.sensorFrame && SENSOR_FRAMES[shot.camera.sensorFrame]
+    ? shot.camera.sensorFrame
+    : state.sensorFrame;
+  const lensAspectKey = shot?.camera?.lensAspect && LENS_ASPECT_MAP[shot.camera.lensAspect]
+    ? shot.camera.lensAspect
+    : state.lensAspect;
+  const focalMm = Number.isFinite(shot?.camera?.focal) && shot.camera.focal > 0
+    ? shot.camera.focal
+    : state.focal;
+  const targetFov = Number.isFinite(shot?.camera?.fov) && shot.camera.fov > 0
+    ? shot.camera.fov
+    : focalToFov(focalMm, sensorFrameKey);
+  const keepRoll = typeof cfg.roll === 'number'
+    ? normalizeRollDeg(cfg.roll)
+    : (Number.isFinite(shot?.camera?.roll) ? normalizeRollDeg(shot.camera.roll) : normalizeRollDeg(state.camRoll));
+
+  let pose = null;
+  let camMode = cfg.mode || 'orbit';
+
+  if (cfg.key === 'inside') {
+    if (isTargetObject && object && classifyDirectorTarget(object) === 'character') {
+      const fInfo = getDirectorTargetFramingInfo('character', object);
+      pose = computePresetPoseForBounds(THREE, 'closeup', bounds, camera.aspect, targetFov, {
+        isCharacter: true,
+        facingYaw: fInfo?.facingYaw || 0,
+        avoidInside: true,
+      });
+      camMode = 'orbit';
+    } else if (isTargetObject) {
+      pose = computePresetPoseForBounds(THREE, 'closeup', bounds, camera.aspect, targetFov, { avoidInside: true });
+      camMode = 'orbit';
+    } else {
+      pose = computeInsidePoseForBounds(THREE, bounds);
+      camMode = 'fly';
+    }
+  } else {
+    const center = bounds.getCenter(new THREE.Vector3());
+    let dir;
+    if (cfg.fixedDir) {
+      dir = new THREE.Vector3(...cfg.fixedDir);
+      if (isTargetObject && object && classifyDirectorTarget(object) === 'character') {
+        const fInfo = getDirectorTargetFramingInfo('character', object);
+        dir.x = -dir.x;
+        dir.z = -dir.z;
+        if (fInfo?.facingYaw) {
+          dir.applyAxisAngle(_worldUp, fInfo.facingYaw);
+        }
+      }
+    } else if (
+      shot?.camera
+      && Array.isArray(shot.camera.position) && shot.camera.position.length === 3
+      && Array.isArray(shot.camera.target) && shot.camera.target.length === 3
+    ) {
+      const prevPos = new THREE.Vector3().fromArray(shot.camera.position);
+      const prevTgt = new THREE.Vector3().fromArray(shot.camera.target);
+      dir = prevPos.sub(prevTgt);
+      if (dir.lengthSq() < 1e-6) {
+        dir = camera.position.clone().sub(center);
+      }
+    } else {
+      dir = camera.position.clone().sub(center);
+    }
+    if (dir.lengthSq() < 1e-6) {
+      const fallbackPreset = ALL_CAM_PRESETS[cfg.key] || ALL_CAM_PRESETS.full_shot;
+      dir.set(...(fallbackPreset.dir || [-0.45, 0.25, -0.86]));
+    }
+    const frameParams = getFramingProjectionParams(camera.aspect, targetFov);
+    pose = computeFramingPoseForBounds(
+      THREE,
+      bounds,
+      dir,
+      cfg.pad ?? 0.12,
+      frameParams.aspect,
+      frameParams.fovDeg,
+      cfg.targetYRatio || 0
+    );
+  }
+
+  if (!pose) return null;
+  const levelQ = computeLevelQuaternion(pose.position, pose.target);
+  const rolledQ = applyRollToQuaternion(levelQ, keepRoll);
+  return {
+    position: pose.position,
+    target: pose.target,
+    quaternion: rolledQ,
+    fov: targetFov,
+    focal: focalMm,
+    roll: keepRoll,
+    sensorFrame: sensorFrameKey,
+    sensorFrameLabel: (SENSOR_FRAMES[sensorFrameKey] || SENSOR_FRAMES.fullframe).label,
+    lensAspect: lensAspectKey,
+    camMode,
+    subjectObject: object,
+    subjectLabel: isTargetObject ? label : '',
+    subjectKind: isTargetObject ? targetInfo.kind : '',
+    label,
+  };
+}
+
+function cancelStoryboardMove() {
+  if (!storyboardMoveAnim) return;
+  storyboardMoveAnim = null;
+}
+
+function startStoryboardCameraMove(shot, { durationMs = 2400, fromDropdown = false, loop = false, onComplete = null } = {}) {
+  cancelStoryboardMove();
+  const moveType = normalizeCameraMove(shot?.cameraMove);
+  if (isStaticCameraMove(moveType)) {
+    onComplete?.();
+    return;
+  }
+  const basePos = shot?.camera && Array.isArray(shot.camera.position)
+    ? new THREE.Vector3().fromArray(shot.camera.position)
+    : camera.position.clone();
+  const baseTarget = shot?.camera && Array.isArray(shot.camera.target)
+    ? new THREE.Vector3().fromArray(shot.camera.target)
+    : orbit.target.clone();
+  const baseRoll = Number.isFinite(shot?.camera?.roll)
+    ? normalizeRollDeg(shot.camera.roll)
+    : normalizeRollDeg(state.camRoll);
+  const baseFov = Number.isFinite(shot?.camera?.fov) && shot.camera.fov > 0
+    ? shot.camera.fov
+    : camera.fov;
+  const baseMode = shot?.camera?.camMode === 'fly' ? 'fly' : 'orbit';
+
+  const offset = basePos.clone().sub(baseTarget);
+  const baseDist = Math.max(offset.length(), 0.25);
+  const dirToCam = offset.lengthSq() > 1e-6
+    ? offset.clone().normalize()
+    : new THREE.Vector3(0, 0, 1);
+  const fwd = baseTarget.clone().sub(basePos);
+  if (fwd.lengthSq() < 1e-6) {
+    fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  }
+  fwd.normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, _worldUp);
+  if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+  else right.normalize();
+
+  if (moveType === '无人机俯冲逼近' || moveType === '道具第一视角') {
+    setCamMode('fly');
+  } else if (baseMode === 'orbit') {
+    setCamMode('orbit');
+  }
+
+  storyboardMoveAnim = {
+    moveType,
+    basePos,
+    baseTarget,
+    baseDist,
+    dirToCam,
+    fwd,
+    right,
+    baseRoll,
+    baseFov,
+    elapsed: 0,
+    durationSec: Math.max(0.8, durationMs / 1000),
+    loop: Boolean(loop),
+    fromDropdown: Boolean(fromDropdown),
+    onComplete,
+  };
+}
+
+function updateStoryboardMove(dt) {
+  if (!storyboardMoveAnim) return false;
+  const mv = storyboardMoveAnim;
+  mv.elapsed += dt;
+  const rawT = mv.loop
+    ? (mv.elapsed / mv.durationSec)
+    : Math.min(1, mv.elapsed / mv.durationSec);
+  const eased = mv.loop ? rawT : easeInOutSine(rawT);
+
+  const nextPos = mv.basePos.clone();
+  const nextTarget = mv.baseTarget.clone();
+  let nextRoll = mv.baseRoll;
+  let nextFov = mv.baseFov;
+
+  switch (mv.moveType) {
+    case '向上俯仰': {
+      // 三脚架固定：从主体偏下平滑向上俯仰到偏上三分之一
+      const pitchDeg = THREE.MathUtils.lerp(-14, 10, eased);
+      const rotFwd = mv.fwd.clone().applyAxisAngle(mv.right, THREE.MathUtils.degToRad(pitchDeg));
+      nextTarget.copy(mv.basePos).addScaledVector(rotFwd, mv.baseDist);
+      break;
+    }
+    case '向右摇镜': {
+      // 三脚架固定：自左向右平滑水平摇镜至主体居中
+      const yawDeg = THREE.MathUtils.lerp(16, 0, eased);
+      const rotFwd = mv.fwd.clone().applyAxisAngle(_worldUp, THREE.MathUtils.degToRad(yawDeg));
+      nextTarget.copy(mv.basePos).addScaledVector(rotFwd, mv.baseDist);
+      break;
+    }
+    case '推轨/前推': {
+      const dist = THREE.MathUtils.lerp(mv.baseDist, Math.max(0.18, mv.baseDist * 0.64), eased);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      break;
+    }
+    case '拉轨/后拉': {
+      const dist = THREE.MathUtils.lerp(mv.baseDist, mv.baseDist * 1.44, eased);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      break;
+    }
+    case '向左横移': {
+      const slide = -mv.baseDist * 0.30 * eased;
+      nextPos.addScaledVector(mv.right, slide);
+      nextTarget.addScaledVector(mv.right, slide);
+      break;
+    }
+    case '斜向跟进': {
+      const startOff = mv.dirToCam.clone().multiplyScalar(mv.baseDist * 1.25)
+        .applyAxisAngle(_worldUp, THREE.MathUtils.degToRad(-22));
+      const endOff = mv.dirToCam.clone().multiplyScalar(Math.max(0.2, mv.baseDist * 0.78));
+      nextPos.copy(mv.baseTarget).add(startOff.lerp(endOff, eased));
+      break;
+    }
+    case '平行跟随': {
+      const travel = mv.baseDist * 0.32 * (eased - 0.5);
+      nextPos.addScaledVector(mv.right, travel);
+      nextTarget.addScaledVector(mv.right, travel);
+      break;
+    }
+    case '水平侧滑': {
+      const glide = mv.baseDist * 0.28 * eased;
+      nextPos.addScaledVector(mv.right, glide);
+      nextTarget.addScaledVector(mv.right, glide);
+      break;
+    }
+    case '手持摄影': {
+      const t = mv.elapsed;
+      const sx = Math.sin(t * 2.7) * 0.012 + Math.sin(t * 6.1) * 0.004;
+      const sy = Math.cos(t * 2.1) * 0.010 + Math.sin(t * 5.3) * 0.003;
+      const sway = Math.sin(eased * Math.PI * 2) * 0.028;
+      nextPos.addScaledVector(mv.right, (sx + sway) * mv.baseDist * 0.35);
+      nextPos.addScaledVector(_worldUp, sy * mv.baseDist * 0.35);
+      nextTarget.addScaledVector(mv.right, sx * mv.baseDist * 0.22);
+      nextTarget.addScaledVector(_worldUp, sy * mv.baseDist * 0.22);
+      nextRoll = mv.baseRoll + Math.sin(t * 1.9) * 0.9;
+      break;
+    }
+    case '升降臂上升': {
+      const rise = mv.baseDist * 0.28 * eased;
+      nextPos.y += rise;
+      nextTarget.y += rise * 0.86;
+      break;
+    }
+    case '弧线环绕': {
+      const angle = mv.loop
+        ? rawT * THREE.MathUtils.degToRad(36)
+        : eased * THREE.MathUtils.degToRad(25);
+      const orbOffset = mv.dirToCam.clone().multiplyScalar(mv.baseDist).applyAxisAngle(_worldUp, angle);
+      nextPos.copy(mv.baseTarget).add(orbOffset);
+      break;
+    }
+    case '无人机俯冲逼近': {
+      const startPos = mv.baseTarget.clone()
+        .addScaledVector(mv.dirToCam, mv.baseDist * 1.55)
+        .addScaledVector(mv.right, mv.baseDist * 0.28);
+      startPos.y += mv.baseDist * 0.65;
+      const endPos = mv.baseTarget.clone()
+        .addScaledVector(mv.dirToCam, Math.max(0.25, mv.baseDist * 0.85));
+      endPos.y += mv.baseDist * 0.16;
+      nextPos.lerpVectors(startPos, endPos, eased);
+      break;
+    }
+    case '摇臂升降俯拍': {
+      const rise = mv.baseDist * 0.56 * eased;
+      const forward = mv.baseDist * 0.28 * eased;
+      nextPos.addScaledVector(mv.fwd, forward);
+      nextPos.y += rise;
+      nextTarget.y -= mv.baseDist * 0.08 * eased;
+      break;
+    }
+    case '极速甩镜': {
+      // 约前 45% 快速甩动带轻微过冲并迅速稳住
+      const p = Math.min(1, rawT / 0.52);
+      const snap = p < 1
+        ? (1 - Math.pow(1 - p, 3)) + Math.sin(p * Math.PI) * 0.08
+        : THREE.MathUtils.lerp(1.03, 1.0, Math.min(1, (rawT - 0.52) / 0.18));
+      const yawDeg = THREE.MathUtils.lerp(42, 0, Math.min(1.06, snap));
+      const rotFwd = mv.fwd.clone().applyAxisAngle(_worldUp, THREE.MathUtils.degToRad(yawDeg));
+      nextTarget.copy(mv.basePos).addScaledVector(rotFwd, mv.baseDist);
+      break;
+    }
+    case '轴向横滚': {
+      nextRoll = mv.baseRoll + 20 * eased;
+      break;
+    }
+    case '低角度仰拍': {
+      const startPos = mv.basePos.clone().addScaledVector(mv.fwd, -mv.baseDist * 0.18);
+      startPos.y = mv.baseTarget.y - mv.baseDist * 0.34;
+      const endPos = mv.basePos.clone();
+      endPos.y = mv.baseTarget.y - mv.baseDist * 0.16;
+      nextPos.lerpVectors(startPos, endPos, eased);
+      nextTarget.y = mv.baseTarget.y + mv.baseDist * 0.14 * eased;
+      break;
+    }
+    case '高角度俯拍': {
+      const startPos = mv.baseTarget.clone()
+        .addScaledVector(mv.dirToCam, mv.baseDist * 1.15);
+      startPos.y = mv.baseTarget.y + mv.baseDist * 0.92;
+      const endPos = mv.baseTarget.clone()
+        .addScaledVector(mv.dirToCam, mv.baseDist * 0.72);
+      endPos.y = mv.baseTarget.y + mv.baseDist * 0.78;
+      nextPos.lerpVectors(startPos, endPos, eased);
+      break;
+    }
+    case '荷兰角/倾斜构图': {
+      const dist = THREE.MathUtils.lerp(mv.baseDist, Math.max(0.2, mv.baseDist * 0.80), eased);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      nextRoll = Math.abs(mv.baseRoll) >= 3 ? mv.baseRoll : 15;
+      break;
+    }
+    case '鸟瞰俯视': {
+      const h = THREE.MathUtils.lerp(mv.baseDist * 1.18, mv.baseDist * 1.06, eased);
+      nextPos.copy(mv.baseTarget).add(new THREE.Vector3(0.0001, h, 0.0001));
+      nextRoll = 0;
+      break;
+    }
+    case '虫视仰拍': {
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, mv.baseDist * 0.72);
+      nextPos.y = mv.baseTarget.y - mv.baseDist * 0.42;
+      nextTarget.y = mv.baseTarget.y + mv.baseDist * 0.28;
+      nextFov = Math.min(95, Math.max(mv.baseFov, 74));
+      break;
+    }
+    case '光学变焦推近': {
+      // 固定机位无视差，仅收窄视角（约放大一倍）
+      nextFov = THREE.MathUtils.lerp(mv.baseFov, Math.max(12, mv.baseFov * 0.52), eased);
+      break;
+    }
+    case '光学变焦拉远':
+    case '基于锁定首帧的变焦拉远': {
+      // 固定机位无视差，仅放宽视角
+      nextFov = THREE.MathUtils.lerp(mv.baseFov, Math.min(92, mv.baseFov * 1.68), eased);
+      break;
+    }
+    case '悬浮机位': {
+      const sway = Math.sin(eased * Math.PI * 2) * mv.baseDist * 0.08;
+      const bob = Math.sin(eased * Math.PI * 2 + Math.PI * 0.5) * mv.baseDist * 0.04;
+      nextPos.addScaledVector(mv.right, sway);
+      nextPos.y += bob;
+      nextTarget.addScaledVector(mv.right, sway * 0.55);
+      nextTarget.y += bob * 0.5;
+      break;
+    }
+    case '复合运镜': {
+      // 同步弧线环绕 + 前推 + 降至平视
+      const angle = THREE.MathUtils.lerp(THREE.MathUtils.degToRad(36), 0, eased);
+      const dist = THREE.MathUtils.lerp(mv.baseDist * 1.28, Math.max(0.22, mv.baseDist * 0.84), eased);
+      const orbOff = mv.dirToCam.clone().multiplyScalar(dist).applyAxisAngle(_worldUp, angle);
+      nextPos.copy(mv.baseTarget).add(orbOff);
+      nextPos.y = mv.baseTarget.y + THREE.MathUtils.lerp(mv.baseDist * 0.34, mv.baseDist * 0.05, eased);
+      break;
+    }
+    case '单镜往返推拉': {
+      const pingPong = rawT < 0.5
+        ? easeInOutSine(rawT * 2)
+        : easeInOutSine(1 - (rawT - 0.5) * 2);
+      const dist = THREE.MathUtils.lerp(mv.baseDist, Math.max(0.2, mv.baseDist * 0.65), pingPong);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      break;
+    }
+    case '过肩镜头':
+    case '大特写': {
+      const dist = THREE.MathUtils.lerp(mv.baseDist, Math.max(0.18, mv.baseDist * 0.86), eased);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      break;
+    }
+    case '道具第一视角': {
+      const breath = Math.sin(eased * Math.PI * 2) * 0.014 * mv.baseDist;
+      nextPos.addScaledVector(_worldUp, breath);
+      break;
+    }
+    default: {
+      const dist = THREE.MathUtils.lerp(mv.baseDist, Math.max(0.2, mv.baseDist * 0.82), eased);
+      nextPos.copy(mv.baseTarget).addScaledVector(mv.dirToCam, dist);
+      break;
+    }
+  }
+
+  state.camRoll = normalizeRollDeg(nextRoll);
+  if (Math.abs(camera.fov - nextFov) > 0.02) {
+    camera.fov = nextFov;
+    camera.updateProjectionMatrix();
+  }
+  camera.up.copy(_worldUp);
+  camera.position.copy(nextPos);
+  orbit.target.copy(nextTarget);
+  camera.lookAt(nextTarget);
+  if (Math.abs(state.camRoll) > 1e-4) {
+    _rollQ.setFromAxisAngle(_rollAxisZ, THREE.MathUtils.degToRad(state.camRoll));
+    camera.quaternion.multiply(_rollQ);
+  }
+  syncFlyFromCamera();
+
+  if (!mv.loop && rawT >= 1) {
+    const cb = mv.onComplete;
+    storyboardMoveAnim = null;
+    syncCamRollUI();
+    if (cb) cb();
+  }
+  return true;
 }
 
 function cancelCameraTransition({ complete = false } = {}) {
@@ -3868,6 +4453,9 @@ function cancelCameraTransition({ complete = false } = {}) {
 function interruptCameraTransitionByUser() {
   if (cameraTransition) {
     cancelCameraTransition();
+  }
+  if (storyboardMoveAnim) {
+    cancelStoryboardMove();
   }
   if (storyboardPanel?.isPlaying()) {
     storyboardPanel.stopPlayback();
@@ -4852,7 +5440,7 @@ function setCleanPreview(on, { announce = false } = {}) {
   state.cleanPreview = Boolean(on);
   document.body.classList.toggle('clean-preview', state.cleanPreview);
   $('btnCleanPreview')?.classList.toggle('on', state.cleanPreview);
-  selectionOutline.setSuppressed(state.cleanPreview);
+  selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
   if (state.cleanPreview) {
     toggleLensAspectMenu(false);
     toggleMaterialPopover(false);
@@ -5115,6 +5703,26 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (k === 'x' && !e.repeat && camPreviewGrid) {
+    const nextSwap = !camPreviewGrid.isSwapped();
+    if (nextSwap) cancelStoryboardMove();
+    camPreviewGrid.setSwapped(nextSwap, { animate: true, announce: true });
+    e.preventDefault();
+    return;
+  }
+  if (k === 'h' && !e.repeat && camPreviewGrid) {
+    if (!camPreviewGrid.isEnabled()) {
+      camPreviewGrid.setEnabled(true, true);
+      camPreviewGrid.setCollapsed(false, { persist: true });
+      flash('已展开导演视图 (H)');
+    } else {
+      const next = !camPreviewGrid.isCollapsed();
+      camPreviewGrid.setCollapsed(next, { persist: true });
+      flash(next ? '已收起导演视图 (H)' : '已展开导演视图 (H)');
+    }
+    e.preventDefault();
+    return;
+  }
   if (k === 'o' && !e.repeat) {
     cancelCameraTransition();
     setAutoOrbit(!state.autoOrbit);
@@ -5173,7 +5781,7 @@ function updateFly(dt) {
 const clock = new THREE.Clock();
 let frames = 0, fpsTimer = 0, lastHud = performance.now();
 
-function renderFrame() {
+function renderSingleMainFrame() {
   if (state.matViewMode === 'depth') {
     updateDepthRangeForCamera(camera);
     const prevTM = renderer.toneMapping;
@@ -5188,12 +5796,20 @@ function renderFrame() {
   selectionOutline.render(selectedObject);
 }
 
+function renderFrame() {
+  if (camPreviewGrid?.isSwapped?.() && !document.body.classList.contains('shot-mode')) {
+    if (camPreviewGrid.renderSwappedMainViewports()) return;
+  }
+  renderSingleMainFrame();
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
   const isTransitioning = updateCameraTransition(dt);
-  if (!isTransitioning) {
+  const isStoryboardMoving = !isTransitioning && updateStoryboardMove(dt);
+  if (!isTransitioning && !isStoryboardMoving) {
     if (state.camMode === 'orbit') {
       orbit.autoRotate = state.autoOrbit && !isGizmoDragging;
       orbit.update(dt);
@@ -5211,9 +5827,17 @@ function animate() {
     hologramOverrideMat.uniforms.uTime.value += dt;
   }
 
-  jointGizmo?.sync();
+  if (!camPreviewGrid?.isSwapped?.()) {
+    jointGizmo?.sync();
+  }
+  if (typeof clampCameraAboveGroundIfEnabled === 'function') {
+    clampCameraAboveGroundIfEnabled();
+  }
   camPreviewGrid?.update(performance.now());
   renderFrame();
+  if (typeof updatePerspectiveGuideOverlay === 'function') {
+    updatePerspectiveGuideOverlay();
+  }
 
   frames++; fpsTimer += dt;
   const now = performance.now();
@@ -5222,6 +5846,7 @@ function animate() {
     frames = 0; fpsTimer = 0; lastHud = now;
     const p = camera.position;
     $('roPos').textContent = `x ${p.x.toFixed(2)} · y ${p.y.toFixed(2)} · z ${p.z.toFixed(2)}`;
+    if (typeof syncCamExtraUI === 'function') syncCamExtraUI();
     storyboardPanel?.refreshContextStrip();
   }
 }
@@ -5259,7 +5884,7 @@ function downloadShot() {
   const finishDownload = (blob, msg) => {
     document.body.classList.remove('shot-mode');
     jointGizmo?.setSuppressed(false);
-    selectionOutline.setSuppressed(state.cleanPreview);
+    selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
     if (!blob) { flash('截图失败'); return; }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -5411,7 +6036,7 @@ function captureMultiViewFrames() {
     camera.updateMatrixWorld(true);
     transformHelper.visible = savedTransformVis;
     jointGizmo?.setSuppressed(false);
-    selectionOutline.setSuppressed(state.cleanPreview);
+    selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
     document.body.classList.remove('shot-mode');
     renderFrame();
   }
@@ -5607,6 +6232,7 @@ document.querySelectorAll('#segCameraMode button').forEach((btn) => {
 $('btnReset').addEventListener('click', () => applyCamera('overview'));
 $('btnFrame').addEventListener('click', () => {
   storyboardPanel?.clearActiveShot?.();
+  clearScopedPerspectiveIfActive();
   tiltTargetKind = 'slot';
   frameModel(new THREE.Vector3(-0.62, 0.62, -0.78), 0.12, 0);
   const activeSlotId = camPreviewGrid?.getActiveSlotId?.() ?? -1;
@@ -5681,15 +6307,504 @@ $('chkFrameBlackout')?.addEventListener('change', (e) => {
 $('btnLensFrameShot')?.addEventListener('click', triggerShot);
 $('focalPreset')?.addEventListener('change', (e) => {
   if (e.target.value === 'custom') return;
+  if (typeof clearExtendedFovOverride === 'function') clearExtendedFovOverride();
   setFocal(+e.target.value, true, { persist: true });
   camPreviewGrid?.markDirty();
 });
 $('focal')?.addEventListener('input', (e) => {
+  if (typeof clearExtendedFovOverride === 'function') clearExtendedFovOverride();
   setFocal(+e.target.value, true, { persist: true });
   camPreviewGrid?.markDirty();
 });
 bindRange('moveSpeed', 'moveSpeed', (v) => v.toFixed(1));
 bindRange('lookSpeed', 'lookSpeed', (v) => v.toFixed(2));
+
+/* ============================================================
+ * 标准透视库与视角扩展参数（默认不启用，永久记忆，支持重置）
+ * ==========================================================*/
+const PERSP_PREFS_STORAGE_KEY = 'glb_studio_perspective_prefs_v1';
+const DEFAULT_PERSP_PREFS = {
+  projId: 'none',
+  showOverlay: true,
+  gridOpacity: 0.48,
+  showFovRings: true,
+  showVpMarkers: true,
+  fovOverride: null,
+  clampAboveGround: false,
+  extraDirty: false,
+};
+
+function loadPerspPrefs() {
+  try {
+    const raw = localStorage.getItem(PERSP_PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PERSP_PREFS };
+    const parsed = JSON.parse(raw);
+    const projId = parsed?.projId && PERSPECTIVE_MAP[parsed.projId] ? parsed.projId : 'none';
+    const fovOverride = Number.isFinite(Number(parsed?.fovOverride)) && parsed.fovOverride !== null
+      ? THREE.MathUtils.clamp(Math.round(Number(parsed.fovOverride)), 15, 360)
+      : null;
+    const gridOpacity = Number.isFinite(Number(parsed?.gridOpacity))
+      ? THREE.MathUtils.clamp(Number(parsed.gridOpacity), 0.15, 0.95)
+      : DEFAULT_PERSP_PREFS.gridOpacity;
+    return {
+      projId,
+      showOverlay: typeof parsed?.showOverlay === 'boolean' ? parsed.showOverlay : true,
+      gridOpacity,
+      showFovRings: typeof parsed?.showFovRings === 'boolean' ? parsed.showFovRings : true,
+      showVpMarkers: typeof parsed?.showVpMarkers === 'boolean' ? parsed.showVpMarkers : true,
+      fovOverride,
+      clampAboveGround: !!parsed?.clampAboveGround,
+      extraDirty: !!parsed?.extraDirty || projId !== 'none' || fovOverride !== null || !!parsed?.clampAboveGround,
+    };
+  } catch {
+    return { ...DEFAULT_PERSP_PREFS };
+  }
+}
+
+function savePerspPrefs() {
+  try {
+    localStorage.setItem(PERSP_PREFS_STORAGE_KEY, JSON.stringify(perspPrefs));
+  } catch {
+    // 忽略存储受限场景
+  }
+}
+
+const perspPrefs = loadPerspPrefs();
+let perspectiveSource = perspPrefs.projId && perspPrefs.projId !== 'none' ? 'manual' : 'none';
+let prePerspCameraSnapshot = null;
+const perspCanvas = $('perspectiveGuideCanvas');
+const _perspRight = new THREE.Vector3();
+const _perspUp = new THREE.Vector3();
+const _perspFwd = new THREE.Vector3();
+const _perspTmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _perspOffset = new THREE.Vector3();
+let activeExtraControl = null;
+
+function getPerspectiveGroundY() {
+  if (modelBounds && !modelBounds.isEmpty()) return modelBounds.min.y;
+  return 0;
+}
+
+function clampCameraAboveGroundIfEnabled() {
+  if (!perspPrefs.clampAboveGround) return;
+  const minY = getPerspectiveGroundY() + 0.08;
+  if (camera.position.y < minY) {
+    camera.position.y = minY;
+  }
+}
+
+function getCameraWorldBasis() {
+  _perspRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+  _perspUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+  _perspFwd.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+  return {
+    right: { x: _perspRight.x, y: _perspRight.y, z: _perspRight.z },
+    up: { x: _perspUp.x, y: _perspUp.y, z: _perspUp.z },
+    fwd: { x: _perspFwd.x, y: _perspFwd.y, z: _perspFwd.z },
+  };
+}
+
+function updatePerspectiveGuideOverlay() {
+  if (!perspCanvas) return;
+  const active = perspPrefs.projId !== 'none'
+    && perspPrefs.showOverlay
+    && !camPreviewGrid?.isSwapped?.()
+    && !document.body.classList.contains('shot-mode');
+  if (!active) {
+    if (!perspCanvas.classList.contains('hidden')) {
+      perspCanvas.classList.add('hidden');
+      clearPerspectiveGuideOverlay(perspCanvas);
+    }
+    return;
+  }
+  if (perspCanvas.classList.contains('hidden')) {
+    perspCanvas.classList.remove('hidden');
+  }
+  renderPerspectiveGuideOverlay(perspCanvas, {
+    projId: perspPrefs.projId,
+    basis: getCameraWorldBasis(),
+    fovDeg: perspPrefs.fovOverride ?? camera.fov,
+    opacity: perspPrefs.gridOpacity,
+    showFovRings: perspPrefs.showFovRings,
+    showVpMarkers: perspPrefs.showVpMarkers,
+    showHorizon: true,
+    gridDensity: 12,
+  });
+}
+
+function applyExtendedFovValue(fovDeg, { persist = true, renderFovOverride = null } = {}) {
+  const clamped = THREE.MathUtils.clamp(Math.round(Number(fovDeg) || camera.fov), 15, 360);
+  perspPrefs.fovOverride = clamped;
+  perspPrefs.extraDirty = true;
+  const renderFov = Number.isFinite(renderFovOverride)
+    ? THREE.MathUtils.clamp(renderFovOverride, 15, 145)
+    : THREE.MathUtils.clamp(clamped, 15, 145);
+  state.fov = renderFov;
+  camera.fov = renderFov;
+  camera.updateProjectionMatrix();
+  if ($('camExtraFov')) $('camExtraFov').value = String(clamped);
+  if ($('camExtraFovOut')) $('camExtraFovOut').textContent = `${clamped}°`;
+  camPreviewGrid?.markDirty();
+  if (persist) savePerspPrefs();
+  syncPerspAndExtraStatus();
+}
+
+function capturePrePerspSnapshot() {
+  if (prePerspCameraSnapshot) return;
+  prePerspCameraSnapshot = {
+    position: camera.position.clone(),
+    target: orbit.target.clone(),
+    quaternion: camera.quaternion.clone(),
+    roll: state.camRoll,
+    camMode: state.camMode,
+    focal: state.focal,
+  };
+}
+
+function restorePrePerspSnapshot() {
+  if (!prePerspCameraSnapshot) return false;
+  const snap = prePerspCameraSnapshot;
+  prePerspCameraSnapshot = null;
+  camera.position.copy(snap.position);
+  orbit.target.copy(snap.target);
+  camera.quaternion.copy(snap.quaternion);
+  state.camRoll = normalizeRollDeg(snap.roll || 0);
+  syncFlyFromCamera();
+  if (state.camMode === 'orbit') {
+    const prevDamp = orbit.enableDamping;
+    orbit.enableDamping = false;
+    orbit.update();
+    orbit.enableDamping = prevDamp;
+    applyCurrentRollToCamera();
+  }
+  syncCamRollUI();
+  return true;
+}
+
+function resetPerspAndExtraToDefault(message = '已重置透视库与视角扩展参数为默认') {
+  closeCustomSelectMenu();
+  perspPrefs.projId = 'none';
+  perspPrefs.showOverlay = true;
+  perspPrefs.gridOpacity = DEFAULT_PERSP_PREFS.gridOpacity;
+  perspPrefs.showFovRings = true;
+  perspPrefs.showVpMarkers = true;
+  perspPrefs.fovOverride = null;
+  perspPrefs.clampAboveGround = false;
+  perspPrefs.extraDirty = false;
+  perspectiveSource = 'none';
+  savePerspPrefs();
+  setFocal(state.focal, true, { persist: false });
+  restorePrePerspSnapshot();
+  syncPerspUI();
+  syncCamExtraUI();
+  updatePerspectiveGuideOverlay();
+  camPreviewGrid?.markDirty();
+  if (message) flash(message);
+}
+
+function getCurrentPerspectiveSnapshot() {
+  const projId = perspPrefs.projId && PERSPECTIVE_MAP[perspPrefs.projId] ? perspPrefs.projId : 'none';
+  return {
+    perspProjId: projId,
+    perspProjName: projId !== 'none' ? PERSPECTIVE_MAP[projId].name : '',
+    perspFovOverride: projId !== 'none' && perspPrefs.fovOverride !== null ? perspPrefs.fovOverride : null,
+  };
+}
+
+function applyRecordedPerspective(rec, { source = 'shot', restoreBaseFov = false } = {}) {
+  const nextId = rec?.perspProjId && PERSPECTIVE_MAP[rec.perspProjId] ? rec.perspProjId : 'none';
+  const nextFov = nextId !== 'none' && Number.isFinite(Number(rec?.perspFovOverride)) && rec.perspFovOverride !== null
+    ? THREE.MathUtils.clamp(Math.round(Number(rec.perspFovOverride)), 15, 360)
+    : null;
+  perspPrefs.projId = nextId;
+  perspPrefs.fovOverride = nextFov;
+  perspPrefs.extraDirty = nextId !== 'none' || nextFov !== null || perspPrefs.clampAboveGround;
+  perspectiveSource = nextId !== 'none' ? source : 'none';
+  if (nextFov !== null) {
+    const savedProj = PERSPECTIVE_MAP[nextId];
+    const renderFov = savedProj && Number.isFinite(savedProj.renderFov)
+      ? THREE.MathUtils.clamp(savedProj.renderFov, 15, 145)
+      : THREE.MathUtils.clamp(nextFov, 15, 145);
+    state.fov = renderFov;
+    camera.fov = renderFov;
+    camera.updateProjectionMatrix();
+  } else if (restoreBaseFov) {
+    const baseFov = focalToFov(state.focal, state.sensorFrame);
+    state.fov = baseFov;
+    camera.fov = baseFov;
+    camera.updateProjectionMatrix();
+  }
+  savePerspPrefs();
+  syncPerspUI();
+  syncCamExtraUI();
+  updatePerspectiveGuideOverlay();
+}
+
+function clearScopedPerspectiveIfActive() {
+  if (perspectiveSource === 'shot' || perspectiveSource === 'slot') {
+    applyRecordedPerspective(null, { source: 'none', restoreBaseFov: true });
+  }
+}
+
+function clearExtendedFovOverride() {
+  if (perspPrefs.fovOverride === null) return;
+  perspPrefs.fovOverride = null;
+  perspPrefs.extraDirty = perspPrefs.clampAboveGround;
+  savePerspPrefs();
+  syncPerspAndExtraStatus();
+  syncCamExtraUI();
+}
+
+function getCameraAnglesAndDistance() {
+  _perspTmpEuler.setFromQuaternion(camera.quaternion, 'YXZ');
+  const yawDeg = THREE.MathUtils.radToDeg(_perspTmpEuler.y);
+  const pitchDeg = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(_perspTmpEuler.x), -89, 89);
+  const dist = Math.max(0.25, camera.position.distanceTo(orbit.target));
+  return { yawDeg, pitchDeg, dist };
+}
+
+function applyExtendedCameraPose({ yawDeg, pitchDeg, dist } = {}) {
+  cancelCameraTransition();
+  cancelStoryboardMove();
+  const cur = getCameraAnglesAndDistance();
+  const nextYaw = Number.isFinite(yawDeg) ? yawDeg : cur.yawDeg;
+  const nextPitch = THREE.MathUtils.clamp(Number.isFinite(pitchDeg) ? pitchDeg : cur.pitchDeg, -89, 89);
+  const nextDist = THREE.MathUtils.clamp(Number.isFinite(dist) ? dist : cur.dist, 0.25, 50);
+
+  if (state.camMode === 'orbit') {
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(THREE.MathUtils.degToRad(nextPitch), THREE.MathUtils.degToRad(nextYaw), THREE.MathUtils.degToRad(state.camRoll), 'YXZ')
+    );
+    _perspOffset.set(0, 0, nextDist).applyQuaternion(q);
+    camera.position.copy(orbit.target).add(_perspOffset);
+    camera.quaternion.copy(q);
+    const prevDamp = orbit.enableDamping;
+    orbit.enableDamping = false;
+    orbit.update();
+    orbit.enableDamping = prevDamp;
+    applyCurrentRollToCamera();
+    syncFlyFromCamera();
+  } else {
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(THREE.MathUtils.degToRad(nextPitch), THREE.MathUtils.degToRad(nextYaw), THREE.MathUtils.degToRad(state.camRoll), 'YXZ')
+    );
+    camera.quaternion.copy(q);
+    yaw = THREE.MathUtils.degToRad(nextYaw);
+    pitch = THREE.MathUtils.degToRad(nextPitch);
+    _perspFwd.set(0, 0, -1).applyQuaternion(q);
+    if (Number.isFinite(dist)) {
+      orbit.target.copy(camera.position).addScaledVector(_perspFwd, nextDist);
+    } else {
+      orbit.target.copy(camera.position).addScaledVector(_perspFwd, cur.dist);
+    }
+  }
+  clampCameraAboveGroundIfEnabled();
+  perspPrefs.extraDirty = true;
+  savePerspPrefs();
+  syncPerspAndExtraStatus();
+  syncCamExtraUI();
+}
+
+function syncPerspAndExtraStatus() {
+  const perspActive = perspPrefs.projId !== 'none';
+  const pTag = $('perspStatusTag');
+  if (pTag) {
+    pTag.textContent = perspActive ? '已启用' : '未启用';
+    pTag.classList.toggle('is-active', perspActive);
+  }
+  const extraActive = perspActive || perspPrefs.extraDirty || perspPrefs.fovOverride !== null || perspPrefs.clampAboveGround;
+  if ($('btnResetPersp')) $('btnResetPersp').disabled = !extraActive;
+  if ($('perspOptions')) $('perspOptions').classList.toggle('hidden', !perspActive);
+
+  const eTag = $('camExtraStatusTag');
+  if (eTag) {
+    eTag.textContent = extraActive ? '已联动' : '默认';
+    eTag.classList.toggle('is-active', extraActive);
+  }
+  if ($('btnResetCamExtra')) $('btnResetCamExtra').disabled = !extraActive;
+}
+
+function syncPerspUI() {
+  const trigText = $('perspProjTriggerText');
+  if (trigText) {
+    const activeProj = PERSPECTIVE_MAP[perspPrefs.projId];
+    trigText.textContent = activeProj ? activeProj.name : '未启用（项目默认）';
+  }
+  if ($('chkPerspOverlay')) $('chkPerspOverlay').checked = perspPrefs.showOverlay;
+  if ($('perspOpacity')) $('perspOpacity').value = String(perspPrefs.gridOpacity);
+  if ($('perspOpacityOut')) $('perspOpacityOut').textContent = `${Math.round(perspPrefs.gridOpacity * 100)}%`;
+  if ($('chkPerspFovRings')) $('chkPerspFovRings').checked = perspPrefs.showFovRings;
+  if ($('chkPerspVp')) $('chkPerspVp').checked = perspPrefs.showVpMarkers;
+  if ($('chkClampGround')) $('chkClampGround').checked = perspPrefs.clampAboveGround;
+  syncPerspAndExtraStatus();
+}
+
+function syncCamExtraUI() {
+  const fovVal = perspPrefs.fovOverride !== null ? perspPrefs.fovOverride : Math.round(camera.fov);
+  if (activeExtraControl !== 'fov') {
+    if ($('camExtraFov')) $('camExtraFov').value = String(THREE.MathUtils.clamp(fovVal, 15, 360));
+    if ($('camExtraFovOut')) $('camExtraFovOut').textContent = `${fovVal}°`;
+  }
+  const { yawDeg, pitchDeg, dist } = getCameraAnglesAndDistance();
+  if (activeExtraControl !== 'dist') {
+    const dClamped = THREE.MathUtils.clamp(dist, 0.25, 50);
+    if ($('camExtraDist')) $('camExtraDist').value = dClamped.toFixed(2);
+    if ($('camExtraDistOut')) $('camExtraDistOut').textContent = `${dClamped.toFixed(1)}m`;
+  }
+  if (activeExtraControl !== 'yaw') {
+    const yRound = Math.round(THREE.MathUtils.clamp(yawDeg, -180, 180));
+    if ($('camExtraYaw')) $('camExtraYaw').value = String(yRound);
+    if ($('camExtraYawOut')) $('camExtraYawOut').textContent = `${yRound}°`;
+  }
+  if (activeExtraControl !== 'pitch') {
+    const pRound = Math.round(THREE.MathUtils.clamp(pitchDeg, -89, 89));
+    if ($('camExtraPitch')) $('camExtraPitch').value = String(pRound);
+    if ($('camExtraPitchOut')) $('camExtraPitchOut').textContent = `${pRound}°`;
+  }
+}
+
+// 标准透视库自定义下拉列表（滚动条与项目一致，选中联动视角扩展参数与视窗透视）
+const perspTriggerEl = $('perspProjTrigger');
+function selectPerspectiveProjection(nextId) {
+  const validId = nextId && PERSPECTIVE_MAP[nextId] ? nextId : 'none';
+  if (validId === 'none') {
+    resetPerspAndExtraToDefault('已停用标准透视库，恢复项目默认');
+    return;
+  }
+  if (perspPrefs.projId === 'none') {
+    capturePrePerspSnapshot();
+  }
+  const proj = PERSPECTIVE_MAP[validId];
+  perspPrefs.projId = validId;
+  perspPrefs.extraDirty = true;
+  perspectiveSource = 'manual';
+
+  // 联动视角扩展参数与 3D 视窗透视效果
+  applyExtendedFovValue(proj.defaultFov, {
+    persist: false,
+    renderFovOverride: Number.isFinite(proj.renderFov) ? proj.renderFov : null,
+  });
+  const posePatch = {};
+  if (Number.isFinite(proj.presetYaw)) posePatch.yawDeg = proj.presetYaw;
+  if (Number.isFinite(proj.presetPitch)) posePatch.pitchDeg = proj.presetPitch;
+  if (Object.keys(posePatch).length > 0) {
+    applyExtendedCameraPose(posePatch);
+  }
+  savePerspPrefs();
+  syncPerspUI();
+  syncCamExtraUI();
+  updatePerspectiveGuideOverlay();
+  camPreviewGrid?.markDirty();
+  flash(`已切换至「${proj.name}」（视场 ${proj.defaultFov}°）`);
+}
+
+if (perspTriggerEl) {
+  const perspTopItems = [{ value: 'none', label: '未启用（项目默认）', title: '停用透视参考并恢复默认参数' }];
+  const perspMenuGroups = PERSPECTIVE_GROUPS.map((grp) => ({
+    label: grp.cat,
+    items: grp.items.map((item) => ({
+      value: item.id,
+      label: item.name,
+      title: `${item.name} · 默认视场 ${item.defaultFov}°`,
+    })),
+  }));
+  perspTriggerEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openCustomSelectMenu(perspTriggerEl, {
+      topItems: perspTopItems,
+      groups: perspMenuGroups,
+      value: perspPrefs.projId,
+      minWidth: 230,
+      onSelect: (val) => selectPerspectiveProjection(val),
+    });
+  });
+}
+
+$('chkPerspOverlay')?.addEventListener('change', (e) => {
+  perspPrefs.showOverlay = e.target.checked;
+  savePerspPrefs();
+  updatePerspectiveGuideOverlay();
+});
+$('perspOpacity')?.addEventListener('input', (e) => {
+  perspPrefs.gridOpacity = THREE.MathUtils.clamp(+e.target.value, 0.15, 0.95);
+  if ($('perspOpacityOut')) $('perspOpacityOut').textContent = `${Math.round(perspPrefs.gridOpacity * 100)}%`;
+  savePerspPrefs();
+  updatePerspectiveGuideOverlay();
+});
+$('chkPerspFovRings')?.addEventListener('change', (e) => {
+  perspPrefs.showFovRings = e.target.checked;
+  savePerspPrefs();
+  updatePerspectiveGuideOverlay();
+});
+$('chkPerspVp')?.addEventListener('change', (e) => {
+  perspPrefs.showVpMarkers = e.target.checked;
+  savePerspPrefs();
+  updatePerspectiveGuideOverlay();
+});
+$('btnResetPersp')?.addEventListener('click', () => {
+  resetPerspAndExtraToDefault('已重置标准透视库与视角扩展参数');
+});
+
+const bindExtraDragGuard = (id, key) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener('pointerdown', () => { activeExtraControl = key; });
+  el.addEventListener('pointerup', () => { if (activeExtraControl === key) activeExtraControl = null; });
+  el.addEventListener('change', () => { if (activeExtraControl === key) activeExtraControl = null; });
+  el.addEventListener('blur', () => { if (activeExtraControl === key) activeExtraControl = null; });
+};
+bindExtraDragGuard('camExtraFov', 'fov');
+bindExtraDragGuard('camExtraDist', 'dist');
+bindExtraDragGuard('camExtraYaw', 'yaw');
+bindExtraDragGuard('camExtraPitch', 'pitch');
+
+$('camExtraFov')?.addEventListener('input', (e) => {
+  applyExtendedFovValue(+e.target.value, { persist: true });
+});
+$('camExtraDist')?.addEventListener('input', (e) => {
+  const d = THREE.MathUtils.clamp(+e.target.value, 0.25, 50);
+  if ($('camExtraDistOut')) $('camExtraDistOut').textContent = `${d.toFixed(1)}m`;
+  applyExtendedCameraPose({ dist: d });
+});
+$('camExtraYaw')?.addEventListener('input', (e) => {
+  const y = THREE.MathUtils.clamp(+e.target.value, -180, 180);
+  if ($('camExtraYawOut')) $('camExtraYawOut').textContent = `${Math.round(y)}°`;
+  applyExtendedCameraPose({ yawDeg: y });
+});
+$('camExtraPitch')?.addEventListener('input', (e) => {
+  const p = THREE.MathUtils.clamp(+e.target.value, -89, 89);
+  if ($('camExtraPitchOut')) $('camExtraPitchOut').textContent = `${Math.round(p)}°`;
+  applyExtendedCameraPose({ pitchDeg: p });
+});
+document.querySelectorAll('#camExtraAngles button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.extraAngle;
+    if (mode === 'eye') applyExtendedCameraPose({ pitchDeg: 0 });
+    else if (mode === 'worm') applyExtendedCameraPose({ pitchDeg: 32 });
+    else if (mode === 'bird') applyExtendedCameraPose({ pitchDeg: -48 });
+  });
+});
+$('chkClampGround')?.addEventListener('change', (e) => {
+  perspPrefs.clampAboveGround = e.target.checked;
+  perspPrefs.extraDirty = perspPrefs.projId !== 'none' || perspPrefs.clampAboveGround || perspPrefs.fovOverride !== null;
+  if (perspPrefs.clampAboveGround) clampCameraAboveGroundIfEnabled();
+  savePerspPrefs();
+  syncPerspAndExtraStatus();
+});
+$('btnResetCamExtra')?.addEventListener('click', () => {
+  resetPerspAndExtraToDefault('已重置标准透视库与视角扩展参数');
+});
+
+// 初始化（仅当用户曾主动修改过扩展 FOV 或透视库时才恢复对应值，默认保持项目原有数值）
+syncPerspUI();
+if (perspPrefs.fovOverride !== null) {
+  const savedProj = PERSPECTIVE_MAP[perspPrefs.projId];
+  applyExtendedFovValue(perspPrefs.fovOverride, {
+    persist: false,
+    renderFovOverride: savedProj && Number.isFinite(savedProj.renderFov) ? savedProj.renderFov : null,
+  });
+}
+syncCamExtraUI();
 
 /* 环境 */
 $('envPreset').addEventListener('change', (e) => {
@@ -6160,6 +7275,7 @@ function applyUrlOverrides() {
     getSceneState: () => ({
       renderer,
       scene,
+      mainCamera: camera,
       fov: camera.fov,
       modelBounds,
       transformHelper,
@@ -6168,6 +7284,7 @@ function applyUrlOverrides() {
       viewH: FIXED_H || window.innerHeight,
       lensAspectRatio: state.showFrameGuide ? getLensAspectValue() : 0,
       frameBlackout: Boolean(state.frameBlackout),
+      isDepthMode: state.matViewMode === 'depth',
     }),
     computePresetPose,
     getSelectedTargetInfo: () => (
@@ -6180,16 +7297,47 @@ function applyUrlOverrides() {
         : null
     ),
     getTargetFramingInfo: getDirectorTargetFramingInfo,
+    listDirectorTargets,
+    onPickTarget: (mode, obj) => {
+      if (obj) selectTarget(obj);
+      void mode;
+    },
     onTargetModeChange: (info) => {
       if (info?.message) flash(info.message);
     },
-    onSelectPreset: (camKey, slot, framing) => applyCamera(camKey, {
-      rollOverride: slot ? (slot.roll ?? 0) : null,
-      preserveSlotId: slot ? slot.id : null,
-      framingOverride: framing || null,
+    onSwapChange: (isSwapped, { announce } = {}) => {
+      if (isSwapped) cancelStoryboardMove();
+      selectionOutline.setSuppressed(Boolean(isSwapped || state.cleanPreview));
+      jointGizmo?.setSuppressed(Boolean(isSwapped));
+      if (announce) {
+        flash(isSwapped ? '已互换：当前视窗展示四机位视图（可独立拖拽调整）' : '已切回主视窗与导演视图');
+      }
+    },
+    getMainCameraState: () => ({
+      focal: state.focal,
+      label: document.querySelector('#camPresets button.on')?.textContent?.trim() || '',
     }),
+    renderMainSnapshot: () => {
+      renderSingleMainFrame();
+      return renderer.domElement;
+    },
+    renderSwappedFrameNow: () => {
+      camPreviewGrid?.renderSwappedMainViewports?.();
+      return renderer.domElement;
+    },
+    updateDepthRangeForCamera,
+    onSelectPreset: (camKey, slot, framing) => {
+      cancelStoryboardMove();
+      applyRecordedPerspective(null, { source: 'slot', restoreBaseFov: true });
+      applyCamera(camKey, {
+        rollOverride: slot ? (slot.roll ?? 0) : null,
+        preserveSlotId: slot ? slot.id : null,
+        framingOverride: framing || null,
+      });
+    },
     onApplyCustomPose: (pose, slot) => {
       cancelCameraTransition();
+      cancelStoryboardMove();
       storyboardPanel?.clearActiveShot?.();
       tiltTargetKind = slot ? 'slot' : 'free';
       const nextRoll = Number.isFinite(pose.roll) ? normalizeRollDeg(pose.roll) : extractRollDegFromQuaternion(pose.quaternion);
@@ -6214,9 +7362,11 @@ function applyUrlOverrides() {
         applyCurrentRollToCamera();
       }
       document.querySelectorAll('#camPresets button').forEach((b) => b.classList.remove('on'));
+      applyRecordedPerspective(pose, { source: 'slot', restoreBaseFov: false });
       syncCamRollUI();
     },
     onCaptureCurrentPose: (slotId) => {
+      const perspSnap = getCurrentPerspectiveSnapshot();
       const captured = {
         position: camera.position.clone(),
         quaternion: camera.quaternion.clone(),
@@ -6225,12 +7375,14 @@ function applyUrlOverrides() {
         focal: state.focal,
         roll: normalizeRollDeg(state.camRoll),
         camMode: state.camMode,
+        ...perspSnap,
       };
       tiltTargetKind = 'slot';
       syncCamRollUI();
       const mode = camPreviewGrid?.getTargetMode?.() || 'scene';
       const modeHint = mode === 'character' ? '（已绑定当前锁定人物）' : mode === 'object' ? '（已绑定当前锁定物体）' : '';
-      flash(`已抓取当前视窗位置与景别（${Math.round(state.focal)}mm${captured.roll ? ` · ${formatRollDeg(captured.roll)}` : ''}）到机位${slotId}${modeHint}`);
+      const perspHint = perspSnap.perspProjName ? ` · ${perspSnap.perspProjName}` : '';
+      flash(`已抓取当前视窗位置与景别（${Math.round(state.focal)}mm${captured.roll ? ` · ${formatRollDeg(captured.roll)}` : ''}${perspHint}）到机位${slotId}${modeHint}`);
       return captured;
     },
     onLocateSlot: (slot) => {
@@ -6248,10 +7400,12 @@ function applyUrlOverrides() {
           let pose = null;
           if (slot.customPose) {
             setFocal(slot.customPose.focal ?? fovToFocal(slot.customPose.fov));
+            applyRecordedPerspective(slot.customPose, { source: 'slot', restoreBaseFov: false });
             const dir = slot.customPose.position.clone().sub(slot.customPose.target);
             if (dir.lengthSq() < 1e-6) camera.getWorldDirection(dir).negate();
             pose = computeFramingPoseForBounds(THREE, objBounds, dir, 0.2, camera.aspect, camera.fov);
           } else {
+            applyRecordedPerspective(null, { source: 'slot', restoreBaseFov: true });
             pose = computePresetPoseForBounds(THREE, slot.camKey, objBounds, camera.aspect, camera.fov, {
               isCharacter: hasLockedTarget ? lockedFraming.isCharacter : classifyDirectorTarget(targetObj) === 'character',
               facingYaw: hasLockedTarget ? lockedFraming.facingYaw : 0,
@@ -6290,12 +7444,15 @@ function applyUrlOverrides() {
           applyCurrentRollToCamera();
         }
         document.querySelectorAll('#camPresets button').forEach((b) => b.classList.remove('on'));
+        applyRecordedPerspective(slot.customPose, { source: 'slot', restoreBaseFov: false });
         syncCamRollUI();
       } else {
+        applyRecordedPerspective(null, { source: 'slot', restoreBaseFov: true });
         applyCamera(slot.camKey, { rollOverride: slotRoll, preserveSlotId: slot.id });
       }
     },
     onResetView: (defaultCamKey, slotId) => {
+      applyRecordedPerspective(null, { source: 'slot', restoreBaseFov: true });
       const framing = camPreviewGrid?.getActiveFraming?.();
       const framingOverride = framing && framing.mode !== 'scene' && framing.valid ? framing : null;
       applyCamera(defaultCamKey || 'overview', {
@@ -6320,6 +7477,7 @@ function applyUrlOverrides() {
       showFrameGuide: Boolean(state.showFrameGuide),
       camMode: state.camMode,
       autoOrbit: state.autoOrbit,
+      ...getCurrentPerspectiveSnapshot(),
       propCount: propSystem.items.length,
       nextAutoPropColor: pickNextAutoPropColor({ commit: false }),
       selectedPropLabel: selectedObject?.userData?.isStandaloneProp
@@ -6332,9 +7490,8 @@ function applyUrlOverrides() {
         ? (selectedObject.userData.jointPose || null)
         : null,
       transformMode: state.transformMode,
-      selectedObjectLabel: selectedObject
-        ? (selectedObject.userData?.propLabel || prettyNodeName(selectedObject.name || '(未命名)', 0, 1))
-        : '',
+      selectedObjectLabel: selectedObject ? getDirectorTargetLabel(selectedObject) : '',
+      selectedObjectKind: selectedObject ? (classifyDirectorTarget(selectedObject) || '') : '',
       selectedObjectRawName: selectedObject?.name || '',
       selectedObjectMeshIndex: getMeshIndexOf(selectedObject),
       inferShotSize: inferCurrentShotSize,
@@ -6350,6 +7507,7 @@ function applyUrlOverrides() {
         sensorFrameLabel: (SENSOR_FRAMES[state.sensorFrame] || SENSOR_FRAMES.fullframe).label,
         lensAspect: state.lensAspect,
         fov: camera.fov,
+        ...getCurrentPerspectiveSnapshot(),
       }),
       captureSceneState: captureSceneStateSnapshot,
     }),
@@ -6397,9 +7555,154 @@ function applyUrlOverrides() {
       syncObjectTransformHelper();
     },
     onSetTransformMode: (mode) => setTransformMode(mode),
+    onChangeShotSize: (shot, { onUpdated } = {}) => {
+      cancelCameraTransition();
+      cancelStoryboardMove();
+      if (state.autoOrbit) setAutoOrbit(false, { silent: true });
+      if (camPreviewGrid?.isSwapped?.()) {
+        camPreviewGrid.setSwapped(false, { animate: true, announce: false });
+      }
+      // 保留该分镜自身的透视配置（未选透视则还原默认，避免前一个分镜的透视串台）
+      applyRecordedPerspective(shot?.camera || null, { source: 'shot', restoreBaseFov: true });
+
+      if (
+        shot.subjectRawName
+        || shot.subjectLabel
+        || (typeof shot.subjectMeshIndex === 'number' && shot.subjectMeshIndex >= 0)
+      ) {
+        const hit = findMeshByNameOrIndex(shot.subjectRawName, shot.subjectMeshIndex, {
+          label: shot.subjectLabel,
+          kind: shot.subjectKind,
+        });
+        if (hit && hit !== selectedObject) selectTarget(hit);
+      }
+
+      const framingPose = computeShotSizeFramingPose(shot);
+      if (!framingPose) {
+        flash('请先载入 GLB 模型');
+        return;
+      }
+
+      tiltTargetKind = 'shot';
+      setSensorFrame(framingPose.sensorFrame, { persist: false, skipCameraUpdate: true });
+      if (LENS_ASPECT_MAP[framingPose.lensAspect]) {
+        setLensAspect(framingPose.lensAspect, { persist: false });
+      }
+      setFocal(framingPose.focal, true, { persist: false, skipCameraUpdate: true });
+      document.querySelectorAll('#camPresets button').forEach((b) => b.classList.remove('on'));
+
+      const nextCam = {
+        position: framingPose.position.toArray(),
+        quaternion: framingPose.quaternion.toArray(),
+        target: framingPose.target.toArray(),
+        camMode: framingPose.camMode,
+        focal: framingPose.focal,
+        roll: framingPose.roll,
+        sensorFrame: framingPose.sensorFrame,
+        sensorFrameLabel: framingPose.sensorFrameLabel,
+        lensAspect: framingPose.lensAspect,
+        fov: framingPose.fov,
+        ...getCurrentPerspectiveSnapshot(),
+      };
+      // 先立即持久化新机位数据，确保快速切换分镜时不丢失
+      onUpdated?.({
+        camera: nextCam,
+        subjectLabel: framingPose.subjectLabel || undefined,
+        subjectKind: framingPose.subjectKind || undefined,
+      });
+
+      startCameraTransition(
+        {
+          position: framingPose.position,
+          quaternion: framingPose.quaternion,
+          target: framingPose.target,
+          fov: framingPose.fov,
+          roll: framingPose.roll,
+          camMode: framingPose.camMode,
+        },
+        {
+          durationMs: 420,
+          onComplete: () => {
+            syncCamRollUI();
+            const thumb = captureCleanThumbnail(320, 180);
+            onUpdated?.({ camera: nextCam, thumbnail: thumb });
+            storyboardPanel?.refreshContextStrip();
+            camPreviewGrid?.markDirty();
+            flash(`已调整景别：${framingPose.label} · ${shot.shotSize}`);
+          },
+        }
+      );
+    },
+    onChangeShotMove: (shot) => {
+      cancelCameraTransition();
+      cancelStoryboardMove();
+      if (state.autoOrbit) setAutoOrbit(false, { silent: true });
+      if (camPreviewGrid?.isSwapped?.()) {
+        camPreviewGrid.setSwapped(false, { animate: true, announce: false });
+      }
+      applyRecordedPerspective(shot?.camera || null, { source: 'shot', restoreBaseFov: true });
+
+      tiltTargetKind = 'shot';
+      document.querySelectorAll('#camPresets button').forEach((b) => b.classList.remove('on'));
+
+      const moveType = normalizeCameraMove(shot?.cameraMove);
+      if (isStaticCameraMove(moveType)) {
+        if (shot?.camera) {
+          startCameraTransition(
+            {
+              position: shot.camera.position,
+              quaternion: shot.camera.quaternion,
+              target: shot.camera.target,
+              fov: shot.camera.fov,
+              roll: Number.isFinite(shot.camera.roll) ? normalizeRollDeg(shot.camera.roll) : undefined,
+              camMode: shot.camera.camMode || 'orbit',
+            },
+            { durationMs: 320 }
+          );
+        }
+        flash('已设为固定机位');
+        return;
+      }
+
+      const startMovePreview = () => {
+        startStoryboardCameraMove(shot, {
+          durationMs: Math.min(2800, parseShotDurationMs(shot?.duration)),
+          fromDropdown: true,
+          loop: false,
+        });
+        flash(`正在预览运镜：${moveType}`);
+      };
+
+      if (shot?.camera) {
+        if (shot.camera.sensorFrame) setSensorFrame(shot.camera.sensorFrame, { persist: false, skipCameraUpdate: true });
+        if (shot.camera.lensAspect && LENS_ASPECT_MAP[shot.camera.lensAspect]) {
+          setLensAspect(shot.camera.lensAspect, { persist: false });
+        }
+        if (shot.camera.focal) setFocal(shot.camera.focal, true, { persist: false, skipCameraUpdate: true });
+        startCameraTransition(
+          {
+            position: shot.camera.position,
+            quaternion: shot.camera.quaternion,
+            target: shot.camera.target,
+            fov: Number.isFinite(shot.camera.fov)
+              ? shot.camera.fov
+              : focalToFov(shot.camera.focal || state.focal, shot.camera.sensorFrame || state.sensorFrame),
+            roll: Number.isFinite(shot.camera.roll) ? normalizeRollDeg(shot.camera.roll) : undefined,
+            camMode: shot.camera.camMode || 'orbit',
+          },
+          { durationMs: 320, onComplete: startMovePreview }
+        );
+      } else {
+        startMovePreview();
+      }
+    },
     onApplyShot: (shot, { syncLayers, fromPlayback, onArrival } = {}) => {
+      cancelStoryboardMove();
       if (state.autoOrbit) {
         setAutoOrbit(false, { silent: true });
+      }
+      if (camPreviewGrid?.isSwapped?.()) {
+        camPreviewGrid.setSwapped(false, { animate: false, announce: false });
       }
       if (shot.sceneState) {
         restoreSceneStateSnapshot(shot.sceneState, {
@@ -6407,15 +7710,37 @@ function applyUrlOverrides() {
           includeProps: true,
         });
       }
-      if (shot.subjectRawName || (typeof shot.subjectMeshIndex === 'number' && shot.subjectMeshIndex >= 0)) {
-        const hit = findMeshByNameOrIndex(shot.subjectRawName, shot.subjectMeshIndex);
+      if (
+        shot.subjectRawName
+        || shot.subjectLabel
+        || (typeof shot.subjectMeshIndex === 'number' && shot.subjectMeshIndex >= 0)
+      ) {
+        const hit = findMeshByNameOrIndex(shot.subjectRawName, shot.subjectMeshIndex, {
+          label: shot.subjectLabel,
+          kind: shot.subjectKind,
+        });
         if (hit) selectTarget(hit);
       } else if (selectedObject) {
         selectTarget(null);
       }
       camPreviewGrid?.markDirty();
 
+      const afterArrive = () => {
+        if (shot.cameraMove && !isStaticCameraMove(shot.cameraMove)) {
+          startStoryboardCameraMove(shot, {
+            durationMs: fromPlayback ? parseShotDurationMs(shot.duration) : 2400,
+            fromDropdown: false,
+            loop: false,
+          });
+        }
+        syncCamRollUI();
+        storyboardPanel?.refreshContextStrip();
+        camPreviewGrid?.markDirty();
+        onArrival?.();
+      };
+
       if (shot.camera) {
+        cancelCameraTransition();
         tiltTargetKind = 'shot';
         if (shot.camera.sensorFrame) setSensorFrame(shot.camera.sensorFrame, { persist: false, skipCameraUpdate: true });
         if (shot.camera.lensAspect && LENS_ASPECT_MAP[shot.camera.lensAspect]) {
@@ -6428,49 +7753,59 @@ function applyUrlOverrides() {
           ? shot.camera.fov
           : focalToFov(shot.camera.focal || state.focal, shot.camera.sensorFrame || state.sensorFrame);
         const shotRoll = Number.isFinite(shot.camera.roll) ? normalizeRollDeg(shot.camera.roll) : undefined;
+        const shotMode = shot.camera.camMode || 'orbit';
 
-        startCameraTransition(
-          {
-            position: shot.camera.position,
-            quaternion: shot.camera.quaternion,
-            target: shot.camera.target,
-            fov: targetFov,
-            roll: shotRoll,
-            camMode: shot.camera.camMode || 'orbit',
-          },
-          {
-            durationMs: fromPlayback ? 1050 : 720,
-            onComplete: () => {
-              if (fromPlayback) {
-                setAutoOrbit(shot.cameraMove === '环绕', { silent: true });
-              }
-              syncCamRollUI();
-              storyboardPanel?.refreshContextStrip();
-              camPreviewGrid?.markDirty();
-              onArrival?.();
-            },
-          }
-        );
-      } else {
-        if (fromPlayback) {
-          setAutoOrbit(shot.cameraMove === '环绕', { silent: true });
+        // 默认硬切（点击卡片与预演播放统一立即切换，无跳转过渡动效）
+        if (Array.isArray(shot.camera.position) && shot.camera.position.length === 3) {
+          camera.position.fromArray(shot.camera.position);
         }
-        storyboardPanel?.refreshContextStrip();
-        onArrival?.();
+        if (Array.isArray(shot.camera.target) && shot.camera.target.length === 3) {
+          orbit.target.fromArray(shot.camera.target);
+        }
+        if (Array.isArray(shot.camera.quaternion) && shot.camera.quaternion.length === 4) {
+          camera.quaternion.fromArray(shot.camera.quaternion);
+        } else {
+          camera.up.copy(_worldUp);
+          camera.lookAt(orbit.target);
+        }
+        state.fov = targetFov;
+        camera.fov = targetFov;
+        camera.updateProjectionMatrix();
+        if (shotRoll !== undefined) state.camRoll = shotRoll;
+        setCamMode(shotMode);
+        if (state.camMode === 'orbit') {
+          const prevDamp = orbit.enableDamping;
+          orbit.enableDamping = false;
+          orbit.update();
+          orbit.enableDamping = prevDamp;
+          applyCurrentRollToCamera();
+        } else {
+          syncFlyFromCamera();
+        }
+        applyRecordedPerspective(shot.camera, { source: 'shot', restoreBaseFov: false });
+        afterArrive();
+      } else {
+        applyRecordedPerspective(null, { source: 'shot', restoreBaseFov: true });
+        afterArrive();
       }
     },
-    onSelectSubjectByName: (rawName, meshIndex) => {
-      const hit = findMeshByNameOrIndex(rawName, meshIndex);
+    onSelectSubjectByName: (rawName, meshIndex, subjectLabel = '', subjectKind = '') => {
+      const hit = findMeshByNameOrIndex(rawName, meshIndex, {
+        label: subjectLabel,
+        kind: subjectKind,
+      });
       if (hit) {
         selectTarget(hit);
-        const label = hit.userData?.propLabel || prettyNodeName(hit.name || '(未命名)', 0, 1);
-        flash('已选中分镜关联物体：' + label);
+        const isChar = classifyDirectorTarget(hit) === 'character';
+        const label = getDirectorTargetLabel(hit);
+        flash(`已选中分镜关联${isChar ? '人物' : '物体'}：` + label);
       } else {
-        flash('当前模型中未找到该物体');
+        flash(subjectKind === 'character' ? '当前场景中未找到该人物' : '当前模型中未找到该物体');
       }
     },
     onStopPlayback: () => {
       cancelCameraTransition();
+      cancelStoryboardMove();
       if (state.autoOrbit) setAutoOrbit(false, { silent: true });
     },
     onToast: flash,

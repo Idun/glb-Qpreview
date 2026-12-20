@@ -46,6 +46,9 @@ export const QING_ICONS = {
   user: '<circle cx="12" cy="8" r="3.75" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 19.75c0-3.3 3.13-5.75 7-5.75s7 2.45 7 5.75"/>',
   lock: '<rect x="5" y="11" width="14" height="9.5" rx="2" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3"/>',
   check: '<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="m5.5 12.5 4.2 4.2L18.5 7.5"/>',
+  swap: '<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m7 4-3 3 3 3M4 7h11a4 4 0 0 1 4 4m-2 9 3-3-3-3m3 3H9a4 4 0 0 1-4-4"/>',
+  'fold-corner': '<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 13v7h7m-7 0 6.5-6.5M20 11V4h-7m7 0-6.5 6.5"/>',
+  search: '<circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m16 16 4 4"/>',
 };
 
 export function qingIconSvg(name, className = 'qi-icon') {

@@ -10,6 +10,7 @@
 <body>
   <div id="app">
     <canvas id="viewport"></canvas>
+    <canvas id="perspectiveGuideCanvas" class="perspective-guide-canvas hidden" aria-hidden="true"></canvas>
 
     <div id="frameGuideOverlay" class="frame-guide-overlay" aria-hidden="true">
       <div class="frame-guide-mask fg-top" id="fgMaskTop"></div>
@@ -176,6 +177,42 @@
           </label>
           <p class="hint lens-hint">只看取景框内的画面</p>
         </div>
+
+        <div class="persp-lib-box" id="perspLibBox">
+          <div class="persp-lib-head">
+            <div class="persp-lib-title-wrap">
+              <span class="persp-lib-title">标准透视库</span>
+              <span class="persp-status-tag" id="perspStatusTag">未启用</span>
+            </div>
+            <button type="button" class="btn ghost persp-reset-btn" id="btnResetPersp" title="停用透视库并恢复默认" disabled>重置</button>
+          </div>
+          <button type="button" id="perspProjTrigger" class="custom-select-trigger persp-proj-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="标准透视库">
+            <span class="custom-select-trigger-text" id="perspProjTriggerText">未启用（项目默认）</span>
+            <span class="qi custom-select-trigger-chevron" data-qi="chevron-down-s"></span>
+          </button>
+          <label class="check persp-check persp-overlay-toggle">
+            <input type="checkbox" id="chkPerspOverlay" checked />
+            <span>启用透视参考线</span>
+          </label>
+          <div class="persp-options hidden" id="perspOptions">
+            <label class="row persp-row">
+              <span>线透明度</span>
+              <input type="range" id="perspOpacity" min="0.15" max="0.95" step="0.05" value="0.48" />
+              <output id="perspOpacityOut">48%</output>
+            </label>
+            <div class="persp-sub-checks">
+              <label class="check persp-check">
+                <input type="checkbox" id="chkPerspFovRings" checked />
+                <span>视场角环</span>
+              </label>
+              <label class="check persp-check">
+                <input type="checkbox" id="chkPerspVp" checked />
+                <span>灭点标记</span>
+              </label>
+            </div>
+          </div>
+          <p class="hint persp-hint">默认不启用透视模式并默认勾选参考线；选择透视后将联动机位与分镜并永久记忆。</p>
+        </div>
       </section>
 
       <section class="group">
@@ -321,6 +358,44 @@
             <span>+180°</span>
           </div>
         </div>
+        <div class="cam-extra-box" id="camExtraBox" aria-label="相机与视角扩展参数">
+          <div class="cam-extra-head">
+            <div class="cam-roll-title-wrap">
+              <span class="cam-roll-title">视角扩展参数</span>
+              <span class="persp-status-tag" id="camExtraStatusTag">默认</span>
+            </div>
+            <button type="button" class="btn ghost cam-roll-reset" id="btnResetCamExtra" title="恢复扩展参数为项目默认" disabled>重置</button>
+          </div>
+          <label class="row cam-extra-row">
+            <span>扩展视场</span>
+            <input type="range" id="camExtraFov" min="15" max="360" step="1" value="53" />
+            <output id="camExtraFovOut">53°</output>
+          </label>
+          <label class="row cam-extra-row">
+            <span>推拉距离</span>
+            <input type="range" id="camExtraDist" min="0.25" max="50" step="0.05" value="10" />
+            <output id="camExtraDistOut">10.0m</output>
+          </label>
+          <label class="row cam-extra-row">
+            <span>水平偏航</span>
+            <input type="range" id="camExtraYaw" min="-180" max="180" step="1" value="0" />
+            <output id="camExtraYawOut">0°</output>
+          </label>
+          <label class="row cam-extra-row">
+            <span>俯仰角</span>
+            <input type="range" id="camExtraPitch" min="-89" max="89" step="1" value="0" />
+            <output id="camExtraPitchOut">0°</output>
+          </label>
+          <div class="chips cam-extra-chips" id="camExtraAngles">
+            <button type="button" data-extra-angle="eye">平视</button>
+            <button type="button" data-extra-angle="worm">仰视</button>
+            <button type="button" data-extra-angle="bird">俯视</button>
+          </div>
+          <label class="check cam-extra-check">
+            <input type="checkbox" id="chkClampGround" />
+            <span>锁定地面以上（防钻地）</span>
+          </label>
+        </div>
         <div class="dir-slot-list" id="directorSlotList"></div>
       </section>
 
@@ -461,6 +536,7 @@
             <p>轨道模式：左键旋转 · 右键平移 · 滚轮前后移动</p>
             <p>W / G / R / S — 选择 / 移动 / 旋转 / 缩放（Blender 一致）</p>
             <p>V — 开启 / 关闭右下角机位预览图</p>
+            <p>X — 互换主视窗与四机位视图 · H — 收起 / 展开导演视图</p>
             <p>O — 开启 / 关闭模型自动环绕旋转</p>
             <p>焦段滑块：24mm 广角 → 85mm 长焦，改变透视压缩</p>
             <p>Z / Y — 收起或展开左 / 右侧边栏面板</p>
