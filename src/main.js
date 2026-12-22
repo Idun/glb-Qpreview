@@ -36,6 +36,14 @@ import {
   roleLabelZh,
 } from './agentRandom.js';
 import { createArticulatedDollMesh, DOLL_POSE_PRESETS, DOLL_JOINT_DEFS } from './articulatedDoll.js';
+import {
+  DEFAULT_GAIT_CONFIG,
+  GAIT_MODE_MAP,
+  normalizeGaitConfig,
+  isGaitActive,
+  evaluateGaitPose,
+  roundGaitPoseForStatic,
+} from './gaitCycle.js';
 import { createJointRotationGizmo } from './jointGizmo.js';
 import { createSelectionOutline } from './selectionOutline.js';
 import { ALL_CAM_PRESETS, computeFramingPoseForBounds, computeInsidePoseForBounds, computePresetPoseForBounds } from './cameraPresets.js';
@@ -180,6 +188,25 @@ transformControls.setSpace(state.transformSpace);
 const transformHelper = transformControls.getHelper();
 transformHelper.visible = false;
 scene.add(transformHelper);
+
+// 代理枢轴：让移动 / 旋转 / 缩放三轴始终位于物体包围盒中心（与橘色原点一致），避免被固定在地面
+const transformPivot = new THREE.Group();
+transformPivot.name = '__studio_transform_pivot';
+scene.add(transformPivot);
+let transformPivotTarget = null;
+const transformPivotLocalCenter = new THREE.Vector3();
+let transformPivotHasLocalCenter = false;
+const _tpBox = new THREE.Box3();
+const _tpVecA = new THREE.Vector3();
+const _tpVecB = new THREE.Vector3();
+const _tpQuat = new THREE.Quaternion();
+const _tpMatA = new THREE.Matrix4();
+const _tpMatB = new THREE.Matrix4();
+const _tpParentInv = new THREE.Matrix4();
+const _tpDragStartPivotInv = new THREE.Matrix4();
+const _tpDragStartTargetWorld = new THREE.Matrix4();
+const _tpDragRelMat = new THREE.Matrix4();
+let transformDragActive = false;
 
 /* ============================================================
  * 天空穹顶层 —— three.js 官方 Sky（Preetham 大气散射）
@@ -456,9 +483,10 @@ function updateFrameGuideOverlay() {
   const isClean = document.body.classList.contains('clean-preview');
   const leftBarOpen = !isClean && !document.body.classList.contains('panel-hidden');
   const rightBarOpen = !isClean && !document.body.classList.contains('storyboard-hidden');
-  const leftInset = leftBarOpen ? ($('panel')?.offsetWidth || 296) : 0;
-  const rightInset = rightBarOpen ? ($('storyboardPanel')?.offsetWidth || 320) : 0;
-  const topInset = isClean ? 0 : ($('topbar')?.offsetHeight || 46);
+  const panelWidth = vw <= 820 ? 250 : 296;
+  const leftInset = leftBarOpen ? panelWidth : 0;
+  const rightInset = rightBarOpen ? panelWidth : 0;
+  const topInset = isClean ? 0 : 46;
 
   const rawAvailW = vw - leftInset - rightInset;
   const rawAvailH = vh - topInset;
@@ -1406,6 +1434,182 @@ let historyManager = null;
 let pendingGizmoBeforeSnap = null;
 let pendingPfSliderBeforeSnap = null;
 let pendingPfSliderLabel = '';
+let pendingMatBeforeSnap = null;
+const baselineNodeTransforms = new Map();
+const _nodeTrsEps = 1e-5;
+
+function getObjectPathInModel(obj) {
+  if (!obj || !modelRoot) return null;
+  if (obj === modelRoot) return '';
+  const parts = [];
+  let cur = obj;
+  while (cur && cur !== modelRoot) {
+    const parent = cur.parent;
+    if (!parent) return null;
+    const idx = parent.children.indexOf(cur);
+    if (idx < 0) return null;
+    parts.push(idx);
+    cur = parent;
+  }
+  return cur === modelRoot ? parts.reverse().join('/') : null;
+}
+
+function getObjectByPathInModel(path) {
+  if (!modelRoot) return null;
+  if (path === '' || path == null) return modelRoot;
+  const parts = String(path).split('/');
+  let cur = modelRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    const idx = Number(parts[i]);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= cur.children.length) return null;
+    cur = cur.children[idx];
+  }
+  return cur;
+}
+
+function captureBaselineNodeTransforms(rootObj) {
+  baselineNodeTransforms.clear();
+  if (!rootObj) return;
+  const walk = (node, path) => {
+    if (path) {
+      baselineNodeTransforms.set(path, {
+        position: node.position.toArray(),
+        quaternion: node.quaternion.toArray(),
+        scale: node.scale.toArray(),
+      });
+    }
+    const children = node.children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i], path ? `${path}/${i}` : `${i}`);
+    }
+  };
+  walk(rootObj, '');
+}
+
+function vecArrDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i += 1) {
+    if (Math.abs((a[i] || 0) - (b[i] || 0)) > _nodeTrsEps) return true;
+  }
+  return false;
+}
+
+function captureModifiedNodeTransforms() {
+  if (!modelRoot || !baselineNodeTransforms.size) return {};
+  const modified = {};
+  const walk = (node, path) => {
+    if (path) {
+      const base = baselineNodeTransforms.get(path);
+      if (base) {
+        const p = node.position.toArray();
+        const q = node.quaternion.toArray();
+        const s = node.scale.toArray();
+        if (vecArrDiff(p, base.position) || vecArrDiff(q, base.quaternion) || vecArrDiff(s, base.scale)) {
+          modified[path] = { position: p, quaternion: q, scale: s };
+        }
+      }
+    }
+    const children = node.children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i], path ? `${path}/${i}` : `${i}`);
+    }
+  };
+  walk(modelRoot, '');
+  return modified;
+}
+
+function applyModifiedNodeTransforms(modifiedMap) {
+  if (!modelRoot || !baselineNodeTransforms.size) return false;
+  const next = modifiedMap && typeof modifiedMap === 'object' ? modifiedMap : {};
+  let changed = false;
+  baselineNodeTransforms.forEach((base, path) => {
+    const node = getObjectByPathInModel(path);
+    if (!node) return;
+    const target = next[path] || base;
+    if (
+      vecArrDiff(node.position.toArray(), target.position)
+      || vecArrDiff(node.quaternion.toArray(), target.quaternion)
+      || vecArrDiff(node.scale.toArray(), target.scale)
+    ) {
+      node.position.fromArray(target.position);
+      node.quaternion.fromArray(target.quaternion);
+      node.scale.fromArray(target.scale);
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+function captureEditedMaterials() {
+  if (!modelRoot) return [];
+  const edits = [];
+  const walk = (node, path) => {
+    if (node.isMesh && node.material) {
+      const list = Array.isArray(node.material) ? node.material : [node.material];
+      list.forEach((mat, slot) => {
+        const orig = mat?.userData?._origMat;
+        if (!mat || !orig) return;
+        const cur = {
+          color: mat.color ? mat.color.getHex() : null,
+          metalness: typeof mat.metalness === 'number' ? mat.metalness : null,
+          roughness: typeof mat.roughness === 'number' ? mat.roughness : null,
+          opacity: typeof mat.opacity === 'number' ? mat.opacity : 1,
+          transparent: Boolean(mat.transparent),
+          depthWrite: mat.depthWrite !== undefined ? Boolean(mat.depthWrite) : true,
+        };
+        const differs = cur.color !== orig.color
+          || (cur.metalness !== null && Math.abs(cur.metalness - (orig.metalness ?? cur.metalness)) > 1e-4)
+          || (cur.roughness !== null && Math.abs(cur.roughness - (orig.roughness ?? cur.roughness)) > 1e-4)
+          || Math.abs(cur.opacity - orig.opacity) > 1e-4
+          || cur.transparent !== orig.transparent
+          || cur.depthWrite !== orig.depthWrite;
+        if (differs) {
+          edits.push({ path, slot, ...cur });
+        }
+      });
+    }
+    const children = node.children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i], path ? `${path}/${i}` : `${i}`);
+    }
+  };
+  walk(modelRoot, '');
+  return edits;
+}
+
+function applyEditedMaterials(edits) {
+  if (!modelRoot) return;
+  const editMap = new Map();
+  if (Array.isArray(edits)) {
+    edits.forEach((e) => {
+      if (e && typeof e.path === 'string') {
+        editMap.set(`${e.path}:${Number(e.slot) || 0}`, e);
+      }
+    });
+  }
+  const walk = (node, path) => {
+    if (node.isMesh && node.material) {
+      const list = Array.isArray(node.material) ? node.material : [node.material];
+      list.forEach((mat, slot) => {
+        const orig = mat?.userData?._origMat;
+        if (!mat || !orig) return;
+        const target = editMap.get(`${path}:${slot}`) || orig;
+        if (mat.color && target.color !== null) mat.color.setHex(target.color);
+        if (typeof mat.metalness === 'number' && target.metalness !== null) mat.metalness = target.metalness;
+        if (typeof mat.roughness === 'number' && target.roughness !== null) mat.roughness = target.roughness;
+        mat.opacity = target.opacity;
+        mat.transparent = target.transparent;
+        mat.depthWrite = target.depthWrite;
+        mat.needsUpdate = true;
+      });
+    }
+    const children = node.children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i], path ? `${path}/${i}` : `${i}`);
+    }
+  };
+  walk(modelRoot, '');
+}
 
 function captureSceneHistorySnapshot() {
   const pfSel = polyforkManager?.findPolyforkRoot?.(selectedObject);
@@ -1414,6 +1618,11 @@ function captureSceneHistorySnapshot() {
     selectedHint = { kind: 'polyfork', key: `${pfSel.userData.polyforkAssetId}:${pfSel.userData.polyforkSeq}` };
   } else if (selectedObject?.userData?.isStandaloneProp) {
     selectedHint = { kind: 'prop', key: selectedObject.name };
+  } else if (selectedObject && modelRoot) {
+    const nodePath = getObjectPathInModel(selectedObject);
+    if (nodePath !== null && nodePath !== '') {
+      selectedHint = { kind: 'node', key: nodePath };
+    }
   }
   return {
     modelTransform: modelRoot ? {
@@ -1421,6 +1630,8 @@ function captureSceneHistorySnapshot() {
       quaternion: modelRoot.quaternion.toArray(),
       scale: modelRoot.scale.toArray(),
     } : null,
+    nodeTransforms: captureModifiedNodeTransforms(),
+    materialEdits: captureEditedMaterials(),
     props: serializePlacedProps(),
     polyfork: polyforkManager.serialize(),
     selectedHint,
@@ -1429,14 +1640,24 @@ function captureSceneHistorySnapshot() {
 
 function applySceneHistorySnapshot(snap) {
   if (!snap) return;
+  let modelDirty = false;
   if (modelRoot && snap.modelTransform) {
     if (Array.isArray(snap.modelTransform.position)) modelRoot.position.fromArray(snap.modelTransform.position);
     if (Array.isArray(snap.modelTransform.quaternion)) modelRoot.quaternion.fromArray(snap.modelTransform.quaternion);
     if (Array.isArray(snap.modelTransform.scale)) modelRoot.scale.fromArray(snap.modelTransform.scale);
+    modelDirty = true;
+  }
+  if (snap.nodeTransforms !== undefined && applyModifiedNodeTransforms(snap.nodeTransforms)) {
+    modelDirty = true;
+  }
+  if (modelRoot && modelDirty) {
     modelRoot.updateMatrixWorld(true);
     modelBounds.setFromObject(modelRoot);
     rebuildSceneCollider();
     refreshAgentWalkGrid();
+  }
+  if (snap.materialEdits !== undefined) {
+    applyEditedMaterials(snap.materialEdits);
   }
   restorePlacedProps(snap.props || [], { silent: true, skipSave: false });
   polyforkManager.restore(snap.polyfork || [], { silent: true, skipSave: false });
@@ -1448,9 +1669,13 @@ function applySceneHistorySnapshot(snap) {
     ) || null;
   } else if (snap.selectedHint?.kind === 'prop') {
     restoredTarget = propSystem.items.find((p) => p.name === snap.selectedHint.key) || null;
+  } else if (snap.selectedHint?.kind === 'node') {
+    restoredTarget = getObjectByPathInModel(snap.selectedHint.key);
   }
   selectTarget(restoredTarget);
+  syncMaterialInspector();
   updateBoxHelper();
+  syncTransformPivotPose({ recomputeBounds: true });
   camPreviewGrid?.markDirty();
   storyboardPanel?.refreshPolyforkPlacedList?.();
   storyboardPanel?.refreshContextStrip?.();
@@ -1476,14 +1701,32 @@ function syncUndoRedoUI(histState = historyManager?.getState?.()) {
 
 async function performUndo() {
   if (!historyManager) return;
-  const entry = await historyManager.undo();
-  if (entry) flash(`已撤销：${entry.label}`);
+  try {
+    const entry = await historyManager.undo();
+    if (entry) {
+      flash(`已撤销：${entry.label}`);
+    } else {
+      flash('当前没有可撤销的操作');
+    }
+  } catch (err) {
+    console.error('[history] undo failed:', err);
+    flash('撤销失败，请重试');
+  }
 }
 
 async function performRedo() {
   if (!historyManager) return;
-  const entry = await historyManager.redo();
-  if (entry) flash(`已重做：${entry.label}`);
+  try {
+    const entry = await historyManager.redo();
+    if (entry) {
+      flash(`已重做：${entry.label}`);
+    } else {
+      flash('当前没有可重做的操作');
+    }
+  } catch (err) {
+    console.error('[history] redo failed:', err);
+    flash('重做失败，请重试');
+  }
 }
 
 const polyforkManager = createPolyforkSceneManager({
@@ -2825,14 +3068,9 @@ function resolveStandalonePropColor(cfg, { commit = false } = {}) {
   return pickNextAutoPropColor({ commit });
 }
 
-function applyRobotJointPose(prop, pose = {}, { skipSave = false } = {}) {
-  if (!prop || !prop.userData?.rig) return false;
-  const rig = prop.userData.rig;
-  const cleanPose = cloneJointPoseMap(pose);
-  prop.userData.jointPose = cleanPose;
-
-  const deg = (key, axis) => THREE.MathUtils.degToRad(Number(cleanPose[key]?.[axis] || 0));
-
+function writeRigAngles(rig, poseObj) {
+  if (!rig || !poseObj) return;
+  const deg = (key, axis) => THREE.MathUtils.degToRad(Number(poseObj[key]?.[axis] || 0));
   if (rig.head) {
     rig.head.rotation.set(deg('head', 'x'), deg('head', 'y'), deg('head', 'z'), 'YXZ');
   }
@@ -2878,6 +3116,114 @@ function applyRobotJointPose(prop, pose = {}, { skipSave = false } = {}) {
   if (rig.rightAnkle) {
     rig.rightAnkle.rotation.set(deg('rightAnkle', 'x'), 0, deg('rightAnkle', 'z'), 'XZY');
   }
+}
+
+const _gaitFootInv = new THREE.Matrix4();
+const _gaitFootPos = new THREE.Vector3();
+
+/** 极速解析脚底贴地补偿（用于 60fps 步态循环，避免逐帧遍历全部顶点） */
+function groundPropPivotFast(prop) {
+  const posePivot = prop?.userData?.posePivot;
+  const rig = prop?.userData?.rig;
+  if (!posePivot || !rig) return;
+  if (prop.userData._gaitBasePivotY === undefined) {
+    prop.userData._gaitBasePivotY = posePivot.position.y;
+  }
+  // 估算站立脚踝/脚底到 pivot 原点的偏移，仅取左右最低脚踝点贴地
+  const lAnk = rig.leftAnkle || rig.leftKnee;
+  const rAnk = rig.rightAnkle || rig.rightKnee;
+  if (!lAnk || !rAnk) return;
+  posePivot.position.y = prop.userData._gaitBasePivotY || 0;
+  prop.updateMatrixWorld(true);
+  _gaitFootInv.copy(prop.matrixWorld).invert();
+  const footClear = rig.leftAnkle
+    ? (prop.userData.propTotalH || 1.72) * 0.042
+    : Math.max(0.05, (prop.userData.propTotalH || 1.72) * 0.22);
+  let minY = Infinity;
+  lAnk.getWorldPosition(_gaitFootPos).applyMatrix4(_gaitFootInv);
+  if (_gaitFootPos.y - footClear < minY) minY = _gaitFootPos.y - footClear;
+  rAnk.getWorldPosition(_gaitFootPos).applyMatrix4(_gaitFootInv);
+  if (_gaitFootPos.y - footClear < minY) minY = _gaitFootPos.y - footClear;
+  if (Number.isFinite(minY)) {
+    posePivot.position.y = (prop.userData._gaitBasePivotY || 0) - minY;
+  }
+}
+
+function updatePropGaits(dt) {
+  if (!propSystem?.items?.length) return;
+  const tlState = animationTimeline?.getState?.() || null;
+  let dirtyAny = false;
+  for (let i = 0; i < propSystem.items.length; i += 1) {
+    const prop = propSystem.items[i];
+    if (!prop?.userData?.rig || !isPoseablePropStyle(prop.userData?.propStyle)) continue;
+    const gait = prop.userData.gait;
+    if (!isGaitActive(gait)) continue;
+    let sampleTime = 0;
+    if (gait.syncTimeline && tlState) {
+      sampleTime = Number(tlState.currentTime) || 0;
+    } else if (gait.isPlaying !== false) {
+      prop.userData.gaitClock = (Number(prop.userData.gaitClock) || 0) + dt;
+      sampleTime = prop.userData.gaitClock;
+    } else {
+      sampleTime = Number(gait.pausedPhase) || 0;
+    }
+    const evaluated = evaluateGaitPose(gait, sampleTime);
+    if (!evaluated) continue;
+    writeRigAngles(prop.userData.rig, evaluated.pose);
+    prop.userData._lastGaitPose = evaluated.pose;
+    groundPropPivotFast(prop);
+    dirtyAny = true;
+  }
+  if (dirtyAny) {
+    camPreviewGrid?.markDirty();
+  }
+}
+
+function setPropGaitConfig(prop, patch = {}, { skipSave = false, recordHistory = false } = {}) {
+  if (!prop || !prop.userData?.rig || !isPoseablePropStyle(prop.userData?.propStyle)) return false;
+  const beforeSnap = recordHistory ? (historyManager?.capture?.() || null) : null;
+  const prev = normalizeGaitConfig(prop.userData.gait);
+  const next = normalizeGaitConfig({ ...prev, ...patch });
+  if (next.mode === 'off') {
+    prop.userData.gait = next;
+    prop.userData._lastGaitPose = null;
+    applyRobotJointPose(prop, prop.userData.jointPose || {}, { skipSave: true });
+  } else {
+    if (prev.mode !== next.mode) {
+      next.isPlaying = true;
+      if (prop.userData._gaitBasePivotY === undefined && prop.userData.posePivot) {
+        prop.userData._gaitBasePivotY = prop.userData.posePivot.position.y;
+      }
+    }
+    prop.userData.gait = next;
+    const sampleTime = next.syncTimeline
+      ? (Number(animationTimeline?.getState?.()?.currentTime) || 0)
+      : (next.isPlaying ? (Number(prop.userData.gaitClock) || 0) : (Number(next.pausedPhase) || 0));
+    const evaluated = evaluateGaitPose(next, sampleTime);
+    if (evaluated) {
+      writeRigAngles(prop.userData.rig, evaluated.pose);
+      prop.userData._lastGaitPose = evaluated.pose;
+      groundPropPivotFast(prop);
+    }
+  }
+  updateBoxHelper();
+  camPreviewGrid?.markDirty();
+  if (!skipSave) saveScenePlacedProps();
+  if (beforeSnap) {
+    const modeLabel = GAIT_MODE_MAP[next.mode]?.label || '静止';
+    historyManager.record(`切换步态循环「${modeLabel}」`, beforeSnap);
+  }
+  storyboardPanel?.refreshContextStrip();
+  return true;
+}
+
+function applyRobotJointPose(prop, pose = {}, { skipSave = false } = {}) {
+  if (!prop || !prop.userData?.rig) return false;
+  const rig = prop.userData.rig;
+  const cleanPose = cloneJointPoseMap(pose);
+  prop.userData.jointPose = cleanPose;
+
+  writeRigAngles(rig, cleanPose);
 
   // 自动脚底贴地补偿：按真实顶点最低点计算，确保倾斜/屈膝/坐姿/站姿均严丝合缝贴地不穿模
   const posePivot = prop.userData.posePivot;
@@ -2899,6 +3245,9 @@ function applyRobotJointPose(prop, pose = {}, { skipSave = false } = {}) {
     });
     if (Number.isFinite(minY)) {
       posePivot.position.y = -minY;
+      if (!Object.keys(cleanPose).length) {
+        prop.userData._gaitBasePivotY = -minY;
+      }
     }
   }
 
@@ -2911,6 +3260,11 @@ function applyRobotJointPose(prop, pose = {}, { skipSave = false } = {}) {
 
 function setRobotJointAngle(prop, jointKey, axis, degVal) {
   if (!prop || !prop.userData?.rig) return false;
+  if (isGaitActive(prop.userData.gait)) {
+    const baked = roundGaitPoseForStatic(prop.userData._lastGaitPose || prop.userData.jointPose);
+    prop.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+    prop.userData.jointPose = baked;
+  }
   const nextPose = cloneJointPoseMap(prop.userData.jointPose);
   const cur = { ...(nextPose[jointKey] || {}) };
   cur[axis] = Math.round(Number(degVal) || 0);
@@ -3125,6 +3479,7 @@ function serializePlacedProps() {
       quaternion: prop.quaternion.toArray(),
       scale: prop.scale.toArray(),
       jointPose: prop.userData?.jointPose ? cloneJointPoseMap(prop.userData.jointPose) : null,
+      gait: prop.userData?.gait ? normalizeGaitConfig(prop.userData.gait) : null,
     };
   });
 }
@@ -3145,17 +3500,35 @@ function saveScenePlacedProps(key = currentName || 'default') {
 
 function restorePlacedProps(list, { silent = true, skipSave = false } = {}) {
   const prevSelectedName = selectedObject?.userData?.isStandaloneProp ? selectedObject.name : '';
-  clearPlacedProps({ silent: true, skipSave: true });
-  if (!Array.isArray(list) || !list.length) {
+  const incoming = Array.isArray(list) ? list.filter((it) => it && Array.isArray(it.position)) : [];
+  if (!incoming.length) {
+    clearPlacedProps({ silent: true, skipSave: true });
     if (!skipSave) saveScenePlacedProps();
     return 0;
   }
 
+  const propSig = (cfg, colorHex) => `${cfg.style}|${cfg.role}|${cfg.height}|${cfg.build}|${colorHex}`;
+  const incomingNames = new Set(incoming.map((item, idx) => item.name || `prop_character_${Number(item.propId) || (idx + 1)}`));
+
+  // 原地移除不再存在于快照中的人物模型，保留匹配项以免闪烁及丢失预览锁定
+  for (let i = propSystem.items.length - 1; i >= 0; i -= 1) {
+    const existing = propSystem.items[i];
+    if (!incomingNames.has(existing.name)) {
+      propSystem.items.splice(i, 1);
+      propSystem.root.remove(existing);
+      disposePropGroup(existing);
+      if (selectedObject === existing) selectedObject = null;
+      camPreviewGrid?.onTargetRemoved?.(existing);
+    }
+  }
+
+  const existingByName = new Map();
+  propSystem.items.forEach((p) => existingByName.set(p.name, p));
+
   let maxId = 0;
   let restoredSelected = null;
 
-  list.forEach((item, idx) => {
-    if (!item || !Array.isArray(item.position)) return;
+  incoming.forEach((item, idx) => {
     const cfg = normalizePropConfig({
       style: item.style || 'mannequin',
       role: item.role || 'male',
@@ -3165,26 +3538,47 @@ function restorePlacedProps(list, { silent = true, skipSave = false } = {}) {
     });
     const parsedId = Number(item.propId) || (idx + 1);
     if (parsedId > maxId) maxId = parsedId;
-
+    const itemName = item.name || `prop_character_${parsedId}`;
     const resolvedColorHex = cfg.color || PROP_AUTO_COLORS[idx % PROP_AUTO_COLORS.length];
-    const styleName = PROP_STYLE_LABELS[cfg.style] || '人物模型';
-    const traitDesc = formatPropTraitLabel(cfg);
-    const prop = buildStandalonePropMesh(cfg, parsedId - 1, {
-      preview: false,
-      resolvedColorHex,
-    });
-    prop.name = item.name || `prop_character_${parsedId}`;
-    prop.userData.isStandaloneProp = true;
-    prop.userData.propId = parsedId;
-    prop.userData.propStyle = cfg.style;
-    prop.userData.propConfig = { ...cfg, color: resolvedColorHex };
-    prop.userData.propColorHex = resolvedColorHex;
-    prop.userData.propLabel = item.label || `${styleName} #${parsedId} · ${traitDesc}`;
-    prop.traverse((o) => {
-      if (o.isMesh) {
-        o.userData.standalonePropRoot = prop;
+    const wantSig = propSig(cfg, resolvedColorHex);
+
+    let prop = existingByName.get(itemName) || null;
+    if (prop) {
+      const curCfg = prop.userData?.propConfig || {};
+      const curSig = propSig(curCfg, prop.userData?.propColorHex || curCfg.color || '');
+      if (curSig !== wantSig) {
+        const rmIdx = propSystem.items.indexOf(prop);
+        if (rmIdx >= 0) propSystem.items.splice(rmIdx, 1);
+        propSystem.root.remove(prop);
+        disposePropGroup(prop);
+        prop = null;
       }
-    });
+    }
+
+    if (!prop) {
+      const styleName = PROP_STYLE_LABELS[cfg.style] || '人物模型';
+      const traitDesc = formatPropTraitLabel(cfg);
+      prop = buildStandalonePropMesh(cfg, parsedId - 1, {
+        preview: false,
+        resolvedColorHex,
+      });
+      prop.name = itemName;
+      prop.userData.isStandaloneProp = true;
+      prop.userData.propId = parsedId;
+      prop.userData.propStyle = cfg.style;
+      prop.userData.propConfig = { ...cfg, color: resolvedColorHex };
+      prop.userData.propColorHex = resolvedColorHex;
+      prop.userData.propLabel = item.label || `${styleName} #${parsedId} · ${traitDesc}`;
+      prop.traverse((o) => {
+        if (o.isMesh) {
+          o.userData.standalonePropRoot = prop;
+        }
+      });
+      propSystem.root.add(prop);
+      propSystem.items.push(prop);
+    } else if (item.label) {
+      prop.userData.propLabel = item.label;
+    }
 
     prop.position.fromArray(item.position);
     if (Array.isArray(item.quaternion) && item.quaternion.length === 4) {
@@ -3195,13 +3589,25 @@ function restorePlacedProps(list, { silent = true, skipSave = false } = {}) {
     if (Array.isArray(item.scale) && item.scale.length === 3) {
       prop.scale.fromArray(item.scale);
     }
+    prop.updateMatrixWorld(true);
 
-    if (isPoseablePropStyle(cfg.style) && item.jointPose) {
-      applyRobotJointPose(prop, item.jointPose, { skipSave: true });
+    if (isPoseablePropStyle(cfg.style)) {
+      applyRobotJointPose(prop, item.jointPose || {}, { skipSave: true });
+      const nextGait = normalizeGaitConfig(item.gait);
+      prop.userData.gait = nextGait;
+      if (isGaitActive(nextGait)) {
+        const evalTime = nextGait.syncTimeline
+          ? (Number(animationTimeline?.getState?.()?.currentTime) || 0)
+          : (nextGait.isPlaying ? (Number(prop.userData.gaitClock) || 0) : (Number(nextGait.pausedPhase) || 0));
+        const evaluated = evaluateGaitPose(nextGait, evalTime);
+        if (evaluated) {
+          writeRigAngles(prop.userData.rig, evaluated.pose);
+          prop.userData._lastGaitPose = evaluated.pose;
+          groundPropPivotFast(prop);
+        }
+      }
     }
 
-    propSystem.root.add(prop);
-    propSystem.items.push(prop);
     propSystem.lastPlacedColorHex = resolvedColorHex;
     if (prevSelectedName && prop.name === prevSelectedName) {
       restoredSelected = prop;
@@ -3660,6 +4066,7 @@ function loadModel(url, name) {
     scene.add(modelRoot);
 
     modelBounds = new THREE.Box3().setFromObject(modelRoot);
+    captureBaselineNodeTransforms(modelRoot);
     _yrCache.clear();
     currentUrl = url;
     currentName = name;
@@ -6072,6 +6479,57 @@ function refreshViewportHelpers() {
   applyWireframe();
 }
 
+function computeTargetWorldCenter(target, outCenter, { useCachedModelBounds = true } = {}) {
+  if (!target) {
+    outCenter.set(0, 0, 0);
+    return outCenter;
+  }
+  if (useCachedModelBounds && target === modelRoot && !modelBounds.isEmpty()) {
+    return modelBounds.getCenter(outCenter);
+  }
+  target.updateMatrixWorld(true);
+  _tpBox.setFromObject(target);
+  if (_tpBox.isEmpty()) {
+    return target.getWorldPosition(outCenter);
+  }
+  return _tpBox.getCenter(outCenter);
+}
+
+function cacheTransformPivotLocalCenter(target) {
+  if (!target) {
+    transformPivotHasLocalCenter = false;
+    transformPivotLocalCenter.set(0, 0, 0);
+    return;
+  }
+  target.updateMatrixWorld(true);
+  computeTargetWorldCenter(target, _tpVecA, { useCachedModelBounds: target === modelRoot });
+  _tpMatA.copy(target.matrixWorld).invert();
+  transformPivotLocalCenter.copy(_tpVecA).applyMatrix4(_tpMatA);
+  transformPivotHasLocalCenter = true;
+}
+
+function syncTransformPivotPose({ recomputeBounds = false } = {}) {
+  if (transformDragActive || isGizmoDragging) return;
+  const target = transformPivotTarget;
+  if (!target || !isObjectAttachedToScene(target)) return;
+  target.updateMatrixWorld(true);
+  if (recomputeBounds || !transformPivotHasLocalCenter) {
+    cacheTransformPivotLocalCenter(target);
+  }
+  if (target === modelRoot && !modelBounds.isEmpty()) {
+    modelBounds.getCenter(_tpVecA);
+  } else if (transformPivotHasLocalCenter) {
+    _tpVecA.copy(transformPivotLocalCenter).applyMatrix4(target.matrixWorld);
+  } else {
+    computeTargetWorldCenter(target, _tpVecA);
+  }
+  target.getWorldQuaternion(_tpQuat);
+  transformPivot.position.copy(_tpVecA);
+  transformPivot.quaternion.copy(_tpQuat);
+  transformPivot.scale.set(1, 1, 1);
+  transformPivot.updateMatrixWorld(true);
+}
+
 function syncObjectTransformHelper() {
   const poseActive = Boolean(
     selectedObject?.userData?.isStandaloneProp
@@ -6083,12 +6541,20 @@ function syncObjectTransformHelper() {
   const attached = Boolean(target && isObjectAttachedToScene(target));
   if (poseActive || isWalkingAgent || state.transformMode === 'select' || !attached) {
     transformControls.detach();
+    transformPivotTarget = null;
+    transformPivotHasLocalCenter = false;
     transformHelper.visible = false;
   } else {
+    const targetChanged = transformPivotTarget !== target;
+    transformPivotTarget = target;
+    if (targetChanged || !transformPivotHasLocalCenter) {
+      cacheTransformPivotLocalCenter(target);
+    }
+    syncTransformPivotPose({ recomputeBounds: targetChanged });
     transformControls.enabled = true;
     transformControls.setMode(state.transformMode);
-    if (transformControls.object !== target) {
-      transformControls.attach(target);
+    if (transformControls.object !== transformPivot) {
+      transformControls.attach(transformPivot);
     }
     transformHelper.visible = true;
     transformHelper.updateMatrixWorld(true);
@@ -6257,6 +6723,7 @@ function selectTarget(obj) {
   syncMaterialInspector();
   storyboardPanel?.refreshContextStrip();
   storyboardPanel?.refreshPolyforkPlacedList?.();
+  storyboardPanel?.getAiPanel?.()?.syncSelectedObject?.();
   syncObjectTransformHelper();
   camPreviewGrid?.onSelectionChanged?.(
     normalized
@@ -6268,6 +6735,113 @@ function selectTarget(obj) {
       : null
   );
   animationTimeline?.refreshTarget?.();
+}
+
+function getObjectDetails(obj) {
+  if (!obj || !isObjectAttachedToScene(obj)) return null;
+  obj.updateMatrixWorld(true);
+  const pfRoot = polyforkManager?.findPolyforkRoot?.(obj);
+  const box = new THREE.Box3().setFromObject(obj);
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  if (!box.isEmpty()) {
+    box.getCenter(center);
+    box.getSize(size);
+  } else {
+    obj.getWorldPosition(center);
+  }
+  const worldPos = new THREE.Vector3();
+  obj.getWorldPosition(worldPos);
+  const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+  return {
+    label: getDirectorTargetLabel(obj),
+    rawName: obj.name || '',
+    kind: classifyDirectorTarget(obj) || 'object',
+    meshIndex: getMeshIndexOf(obj),
+    isProp: Boolean(obj.userData?.isStandaloneProp),
+    isPolyfork: Boolean(pfRoot),
+    isAgent: Boolean(obj.userData?.isWalkingAgent),
+    polyforkId: pfRoot?.userData?.polyforkAssetId || '',
+    polyforkSeq: pfRoot?.userData?.polyforkSeq ?? null,
+    position: [round3(worldPos.x), round3(worldPos.y), round3(worldPos.z)],
+    center: [round3(center.x), round3(center.y), round3(center.z)],
+    size: [round3(size.x), round3(size.y), round3(size.z)],
+  };
+}
+
+function getSelectedObjectDetails() {
+  return getObjectDetails(selectedObject);
+}
+
+function getReferenceableObjects(query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const seen = new Set();
+  const results = [];
+  const pushObj = (obj, isSelected = false) => {
+    if (!obj || seen.has(obj) || !isObjectAttachedToScene(obj) || !isNodeVisible(obj)) return;
+    const d = getObjectDetails(obj);
+    if (!d || !d.label) return;
+    if (q) {
+      const hay = `${d.label} ${d.rawName}`.toLowerCase();
+      if (!hay.includes(q)) return;
+    }
+    seen.add(obj);
+    results.push({ ...d, selected: Boolean(isSelected) });
+  };
+
+  if (selectedObject) pushObj(selectedObject, true);
+  propSystem.items.forEach((p) => pushObj(p, selectedObject === p));
+  polyforkManager.items.forEach((g) => pushObj(g, selectedObject === g));
+  agentSystem.items.forEach((a) => pushObj(a, selectedObject === a));
+
+  if (modelRoot) {
+    const meshes = [];
+    modelRoot.traverse((o) => {
+      if (o.isMesh && isNodeVisible(o)) meshes.push(o);
+    });
+    for (let i = 0; i < meshes.length && results.length < 80; i += 1) {
+      pushObj(meshes[i], selectedObject === meshes[i]);
+    }
+  }
+  return results.slice(0, 60);
+}
+
+function selectObjectByReference(ref) {
+  if (!ref) return false;
+  let target = null;
+  if (ref.isProp && ref.rawName) {
+    target = propSystem.items.find((p) => p.name === ref.rawName) || null;
+  }
+  if (!target && ref.isPolyfork) {
+    target = polyforkManager.items.find((g) => (
+      (ref.polyforkId && g.userData?.polyforkAssetId === ref.polyforkId && (ref.polyforkSeq == null || g.userData?.polyforkSeq === ref.polyforkSeq))
+      || (ref.rawName && g.name === ref.rawName)
+      || (ref.label && (g.userData?.polyforkLabel === ref.label || g.userData?.polyforkTitle === ref.label))
+    )) || null;
+  }
+  if (!target && ref.isAgent && ref.rawName) {
+    target = agentSystem.items.find((a) => a.name === ref.rawName) || null;
+  }
+  if (!target && typeof ref.meshIndex === 'number' && ref.meshIndex >= 0 && modelRoot) {
+    let idx = 0;
+    modelRoot.traverse((o) => {
+      if (!target && o.isMesh) {
+        if (idx === ref.meshIndex) target = o;
+        idx += 1;
+      }
+    });
+  }
+  if (!target && ref.rawName && modelRoot) {
+    target = modelRoot.getObjectByName(ref.rawName) || null;
+  }
+  if (!target && ref.label) {
+    const pool = [...propSystem.items, ...polyforkManager.items, ...agentSystem.items];
+    target = pool.find((o) => getDirectorTargetLabel(o) === ref.label) || null;
+  }
+  if (!target) return false;
+  selectTarget(target);
+  flash(`已选中：${getDirectorTargetLabel(target)}`);
+  return true;
 }
 
 function setCleanPreview(on, { announce = false } = {}) {
@@ -6286,10 +6860,19 @@ function setCleanPreview(on, { announce = false } = {}) {
 
 transformControls.addEventListener('dragging-changed', (e) => {
   isGizmoDragging = e.value;
+  transformDragActive = Boolean(e.value);
+  const target = transformPivotTarget;
   if (e.value) {
     dragging = false;
     dragButton = -1;
     clickStart = null;
+    if (target && isObjectAttachedToScene(target)) {
+      transformPivot.updateMatrixWorld(true);
+      target.updateMatrixWorld(true);
+      _tpDragStartPivotInv.copy(transformPivot.matrixWorld).invert();
+      _tpDragStartTargetWorld.copy(target.matrixWorld);
+      _tpDragRelMat.multiplyMatrices(_tpDragStartPivotInv, _tpDragStartTargetWorld);
+    }
     pendingGizmoBeforeSnap = historyManager?.capture?.() || null;
   }
   if (state.camMode === 'orbit') orbit.enabled = !e.value;
@@ -6304,6 +6887,11 @@ transformControls.addEventListener('dragging-changed', (e) => {
       polyforkManager.save();
       storyboardPanel?.refreshPolyforkPlacedList?.();
       if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}「${selPf.userData?.polyforkLabel || selPf.userData?.polyforkTitle || '模型'}」`, pendingGizmoBeforeSnap);
+    } else if (selectedObject && modelRoot && getObjectPathInModel(selectedObject)) {
+      modelBounds.setFromObject(modelRoot);
+      rebuildSceneCollider();
+      refreshAgentWalkGrid();
+      if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}「${prettyNodeName(selectedObject.name || '场景物体', 0, 1)}」`, pendingGizmoBeforeSnap);
     } else if (!selectedObject && modelRoot) {
       modelBounds.setFromObject(modelRoot);
       rebuildSceneCollider();
@@ -6311,18 +6899,44 @@ transformControls.addEventListener('dragging-changed', (e) => {
       if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}主场景模型`, pendingGizmoBeforeSnap);
     }
     pendingGizmoBeforeSnap = null;
+    syncTransformPivotPose({ recomputeBounds: true });
+    storyboardPanel?.getAiPanel?.()?.syncSelectedObject?.();
   }
 });
 transformControls.addEventListener('objectChange', () => {
+  const target = transformPivotTarget;
+  if (!target || !isObjectAttachedToScene(target)) return;
+
+  // 将代理枢轴的世界变换矩阵 delta 应用回真实物体，确保三轴始终围绕物体中心操作
+  transformPivot.updateMatrixWorld(true);
+  _tpMatA.multiplyMatrices(transformPivot.matrixWorld, _tpDragRelMat);
+  if (target.parent) {
+    target.parent.updateMatrixWorld(true);
+    _tpParentInv.copy(target.parent.matrixWorld).invert();
+    _tpMatB.multiplyMatrices(_tpParentInv, _tpMatA);
+  } else {
+    _tpMatB.copy(_tpMatA);
+  }
+  _tpMatB.decompose(target.position, target.quaternion, target.scale);
+  target.updateMatrixWorld(true);
+
   const selPf = polyforkManager?.findPolyforkRoot?.(selectedObject);
   const activeAxis = transformControls.axis;
-  if (selectedObject?.userData?.isStandaloneProp) {
+  if (selectedObject?.userData?.isStandaloneProp && target === selectedObject) {
     if (state.transformMode === 'translate') {
+      selectedObject.getWorldPosition(_tpVecA);
       if (activeAxis !== 'Y' && activeAxis !== 'XY' && activeAxis !== 'YZ') {
         snapPropToHorizonGround(selectedObject, { force: false, silent: true });
       }
       if (activeAxis !== 'Y') {
         resolvePropPlacementCollision(selectedObject);
+      }
+      selectedObject.updateMatrixWorld(true);
+      selectedObject.getWorldPosition(_tpVecB);
+      _tpVecB.sub(_tpVecA);
+      if (_tpVecB.lengthSq() > 1e-8) {
+        transformPivot.position.add(_tpVecB);
+        transformPivot.updateMatrixWorld(true);
       }
       separateAgentsFromProp(selectedObject);
     } else if (state.transformMode === 'scale') {
@@ -6332,11 +6946,19 @@ transformControls.addEventListener('objectChange', () => {
       resolvePropPlacementCollision(selectedObject);
       separateAgentsFromProp(selectedObject);
     }
-  } else if (selPf) {
+  } else if (selPf && target === selPf) {
     if (state.transformMode === 'translate') {
+      selPf.getWorldPosition(_tpVecA);
       // 仅在纯水平拖拽时贴合地面，避免拖拽 Y/XY/YZ 时被吸附锁死
       if (activeAxis === 'X' || activeAxis === 'Z' || activeAxis === 'XZ') {
         polyforkManager.snapToGround(selPf, { force: false, silent: true });
+      }
+      selPf.updateMatrixWorld(true);
+      selPf.getWorldPosition(_tpVecB);
+      _tpVecB.sub(_tpVecA);
+      if (_tpVecB.lengthSq() > 1e-8) {
+        transformPivot.position.add(_tpVecB);
+        transformPivot.updateMatrixWorld(true);
       }
     } else if (state.transformMode === 'scale') {
       selPf.scale.x = Math.max(0.02, Number.isFinite(selPf.scale.x) ? selPf.scale.x : 0.02);
@@ -6345,7 +6967,7 @@ transformControls.addEventListener('objectChange', () => {
     }
     polyforkManager.syncAssetSkeletons?.(selPf);
     storyboardPanel?.syncPolyforkTransformUI?.();
-  } else if (!selectedObject && modelRoot) {
+  } else if (target === modelRoot && modelRoot) {
     modelBounds.setFromObject(modelRoot);
   }
   updateBoxHelper();
@@ -6507,17 +7129,21 @@ window.addEventListener('keydown', (e) => {
   const isTextField = activeEl && (
     activeEl.tagName === 'TEXTAREA'
     || activeEl.tagName === 'SELECT'
+    || activeEl.isContentEditable
     || (activeEl.tagName === 'INPUT' && activeEl.type !== 'range')
   );
   // 撤销 / 重做 / 时间轴关键帧复制粘贴全选快捷键放在 modifier 早退之前
   if (!isTextField && !e.altKey && (e.ctrlKey || e.metaKey)) {
-    const lk = e.key.toLowerCase();
-    if (lk === 'z' && !e.shiftKey) {
+    const lk = (e.key || '').toLowerCase();
+    const code = e.code || '';
+    const isZ = lk === 'z' || code === 'KeyZ';
+    const isY = lk === 'y' || code === 'KeyY';
+    if (isZ && !e.shiftKey) {
       e.preventDefault();
       performUndo();
       return;
     }
-    if ((lk === 'z' && e.shiftKey) || (lk === 'y' && !e.shiftKey)) {
+    if ((isZ && e.shiftKey) || (isY && !e.shiftKey)) {
       e.preventDefault();
       performRedo();
       return;
@@ -6540,7 +7166,7 @@ window.addEventListener('keydown', (e) => {
       }
     }
   }
-  if (/^(INPUT|SELECT|TEXTAREA)$/.test(activeEl?.tagName)) return;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(activeEl?.tagName) || activeEl?.isContentEditable) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'Escape') {
     if (storyboardPanel?.isExportOpen()) {
@@ -6772,6 +7398,7 @@ function animate() {
     }
   }
   updateAgents(dt);
+  updatePropGaits(dt);
   weatherSystem.update(dt);
   if (state.matViewMode === 'hologram' && hologramOverrideMat) {
     hologramOverrideMat.uniforms.uTime.value += dt;
@@ -6779,6 +7406,9 @@ function animate() {
 
   if (!camPreviewGrid?.isSwapped?.()) {
     jointGizmo?.sync();
+    if (!transformDragActive && !isGizmoDragging && transformHelper.visible && transformPivotTarget) {
+      syncTransformPivotPose({ recomputeBounds: false });
+    }
   }
   if (typeof clampCameraAboveGroundIfEnabled === 'function') {
     clampCameraAboveGroundIfEnabled();
@@ -7246,7 +7876,7 @@ document.addEventListener('click', (e) => {
   }
 });
 window.addEventListener('resize', positionLensAspectMenu);
-$('panel')?.addEventListener('scroll', positionLensAspectMenu);
+($('panelScroll') || $('panel'))?.addEventListener('scroll', positionLensAspectMenu);
 $('chkShowFrameGuide')?.addEventListener('change', (e) => {
   setShowFrameGuide(e.target.checked, { persist: true });
 });
@@ -7990,28 +8620,55 @@ $('matSlotSelect')?.addEventListener('change', (e) => {
   activeMatSlot = +e.target.value || 0;
   syncMaterialInspector();
 });
+const beginMatHistory = () => {
+  if (!pendingMatBeforeSnap) {
+    getEditableMaterial();
+    pendingMatBeforeSnap = historyManager?.capture?.() || null;
+  }
+};
+const commitMatHistory = (label) => {
+  if (pendingMatBeforeSnap) {
+    historyManager?.record?.(label, pendingMatBeforeSnap);
+    pendingMatBeforeSnap = null;
+  }
+};
+$('matColor')?.addEventListener('pointerdown', beginMatHistory);
+$('matColor')?.addEventListener('focus', beginMatHistory);
 $('matColor')?.addEventListener('input', (e) => {
+  beginMatHistory();
   const mat = getEditableMaterial();
   if (!mat?.color) return;
   mat.color.set(e.target.value);
   mat.needsUpdate = true;
   $('matColorOut').textContent = e.target.value;
 });
+$('matColor')?.addEventListener('change', () => commitMatHistory('修改材质颜色'));
+
+$('matMetalness')?.addEventListener('pointerdown', beginMatHistory);
 $('matMetalness')?.addEventListener('input', (e) => {
+  beginMatHistory();
   const mat = getEditableMaterial();
   if (!mat || typeof mat.metalness !== 'number') return;
   const v = parseFloat(e.target.value);
   mat.metalness = v;
   $('matMetalnessOut').textContent = v.toFixed(2);
 });
+$('matMetalness')?.addEventListener('change', () => commitMatHistory('修改材质金属度'));
+
+$('matRoughness')?.addEventListener('pointerdown', beginMatHistory);
 $('matRoughness')?.addEventListener('input', (e) => {
+  beginMatHistory();
   const mat = getEditableMaterial();
   if (!mat || typeof mat.roughness !== 'number') return;
   const v = parseFloat(e.target.value);
   mat.roughness = v;
   $('matRoughnessOut').textContent = v.toFixed(2);
 });
+$('matRoughness')?.addEventListener('change', () => commitMatHistory('修改材质粗糙度'));
+
+$('matOpacity')?.addEventListener('pointerdown', beginMatHistory);
 $('matOpacity')?.addEventListener('input', (e) => {
+  beginMatHistory();
   const mat = getEditableMaterial();
   if (!mat) return;
   const v = parseFloat(e.target.value);
@@ -8025,10 +8682,13 @@ $('matOpacity')?.addEventListener('input', (e) => {
   mat.depthWrite = v < 0.99 ? false : (orig ? orig.depthWrite : true);
   $('matOpacityOut').textContent = v.toFixed(2);
 });
+$('matOpacity')?.addEventListener('change', () => commitMatHistory('修改材质不透明度'));
+
 $('btnResetMat')?.addEventListener('click', () => {
   const mat = getEditableMaterial();
   const orig = mat?.userData?._origMat;
   if (!mat || !orig) return;
+  const beforeSnap = historyManager?.capture?.() || null;
   if (mat.color && orig.color !== null) mat.color.setHex(orig.color);
   if (typeof mat.metalness === 'number' && orig.metalness !== null) mat.metalness = orig.metalness;
   if (typeof mat.roughness === 'number' && orig.roughness !== null) mat.roughness = orig.roughness;
@@ -8037,6 +8697,7 @@ $('btnResetMat')?.addEventListener('click', () => {
   mat.depthWrite = orig.depthWrite;
   mat.needsUpdate = true;
   syncMaterialInspector();
+  if (beforeSnap) historyManager?.record?.('还原材质属性', beforeSnap);
   flash('已还原材质初始属性');
 });
 
@@ -8091,6 +8752,8 @@ $('fileInput').addEventListener('change', (e) => {
 /* 面板 / 帮助 */
 function toggleLeftPanel({ announce = false } = {}) {
   const hidden = document.body.classList.toggle('panel-hidden');
+  const leftPanel = $('panel');
+  if (leftPanel) leftPanel.inert = hidden;
   setQingIcon($('iconTogglePanel'), hidden ? 'sidebar-left-open' : 'sidebar-left-close');
   if (announce) flash(hidden ? '已收起左侧面板 (Z)' : '已展开左侧面板 (Z)');
 }
@@ -8527,11 +9190,17 @@ function applyUrlOverrides() {
       selectedPropPose: selectedObject?.userData?.isStandaloneProp
         ? (selectedObject.userData.jointPose || null)
         : null,
+      selectedPropGait: selectedObject?.userData?.isStandaloneProp
+        ? (selectedObject.userData.gait || null)
+        : null,
       transformMode: state.transformMode,
       selectedObjectLabel: selectedObject ? getDirectorTargetLabel(selectedObject) : '',
       selectedObjectKind: selectedObject ? (classifyDirectorTarget(selectedObject) || '') : '',
       selectedObjectRawName: selectedObject?.name || '',
       selectedObjectMeshIndex: getMeshIndexOf(selectedObject),
+      getSelectedObjectDetails,
+      getReferenceableObjects,
+      selectObjectByReference,
       inferShotSize: inferCurrentShotSize,
       captureThumbnail: captureCleanThumbnail,
       captureCameraPose: () => ({
@@ -8588,6 +9257,8 @@ function applyUrlOverrides() {
         const preset = presets.find((p) => p.key === presetKey);
         if (preset) {
           const beforeSnap = historyManager?.capture?.() || null;
+          selectedObject.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+          selectedObject.userData._lastGaitPose = null;
           applyRobotJointPose(selectedObject, preset.pose);
           if (beforeSnap) historyManager.record(`应用姿势「${preset.label}」`, beforeSnap);
           flash(`已应用人物造型：${preset.label}`);
@@ -8602,9 +9273,44 @@ function applyUrlOverrides() {
     onResetRobotPose: () => {
       if (selectedObject?.userData?.isStandaloneProp && isPoseablePropStyle(selectedObject.userData?.propStyle)) {
         const beforeSnap = historyManager?.capture?.() || null;
+        selectedObject.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+        selectedObject.userData._lastGaitPose = null;
         applyRobotJointPose(selectedObject, {});
         if (beforeSnap) historyManager.record('重置模型关节姿势', beforeSnap);
         flash('已重置模型关节姿势');
+      }
+    },
+    onSetPropGait: (patch, opts) => {
+      if (selectedObject?.userData?.isStandaloneProp && isPoseablePropStyle(selectedObject.userData?.propStyle)) {
+        setPropGaitConfig(selectedObject, patch, opts);
+      }
+    },
+    onTogglePropGaitPlay: () => {
+      if (selectedObject?.userData?.isStandaloneProp && isPoseablePropStyle(selectedObject.userData?.propStyle)) {
+        const cur = normalizeGaitConfig(selectedObject.userData.gait);
+        if (!isGaitActive(cur)) return;
+        if (cur.isPlaying) {
+          setPropGaitConfig(selectedObject, {
+            isPlaying: false,
+            pausedPhase: cur.syncTimeline
+              ? (Number(animationTimeline?.getState?.()?.currentTime) || 0)
+              : (Number(selectedObject.userData.gaitClock) || 0),
+          }, { recordHistory: true });
+        } else {
+          selectedObject.userData.gaitClock = Number(cur.pausedPhase) || Number(selectedObject.userData.gaitClock) || 0;
+          setPropGaitConfig(selectedObject, { isPlaying: true }, { recordHistory: true });
+        }
+      }
+    },
+    onBakePropGaitPose: () => {
+      if (selectedObject?.userData?.isStandaloneProp && isPoseablePropStyle(selectedObject.userData?.propStyle)) {
+        const beforeSnap = historyManager?.capture?.() || null;
+        const baked = roundGaitPoseForStatic(selectedObject.userData._lastGaitPose || selectedObject.userData.jointPose);
+        selectedObject.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+        selectedObject.userData._lastGaitPose = null;
+        applyRobotJointPose(selectedObject, baked);
+        if (beforeSnap) historyManager.record('定格步态为静态姿态', beforeSnap);
+        flash('已定格当前步态姿态，可继续微调单关节');
       }
     },
     onPoseEditorStateChange: () => {

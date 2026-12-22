@@ -1020,18 +1020,69 @@ export function createPolyforkSceneManager(deps) {
   }
 
   function restore(list, { silent = true, skipSave = false } = {}) {
-    clearAll({ silent: true, skipSave: true });
-    if (!Array.isArray(list) || !list.length) {
+    const incoming = Array.isArray(list) ? list : [];
+    if (!incoming.length) {
+      clearAll({ silent: true, skipSave: true });
       if (!skipSave) save();
       return 0;
     }
 
+    const keyOfEntry = (entry, idx) => {
+      const asset = normalizePolyforkAsset(entry);
+      if (!asset) return '';
+      const seq = Number(entry.seq) || (idx + 1);
+      return `${asset.id}:${seq}`;
+    };
+    const keyOfGroup = (g) => `${g.userData?.polyforkAssetId}:${g.userData?.polyforkSeq}`;
+
+    const incomingKeys = new Set();
+    incoming.forEach((entry, idx) => {
+      const k = keyOfEntry(entry, idx);
+      if (k) incomingKeys.add(k);
+    });
+
+    // 移除不在快照中的实例
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const g = items[i];
+      if (!incomingKeys.has(keyOfGroup(g))) {
+        items.splice(i, 1);
+        root.remove(g);
+        onTargetRemoved?.(g);
+        disposeInstance(g, { releaseCache: true });
+      }
+    }
+
+    const existingMap = new Map();
+    items.forEach((g) => existingMap.set(keyOfGroup(g), g));
+
     let maxSeq = 0;
-    list.forEach((entry, idx) => {
+    let restoredCount = 0;
+    incoming.forEach((entry, idx) => {
       const asset = normalizePolyforkAsset(entry);
       if (!asset || !Array.isArray(entry.position)) return;
       const seq = Number(entry.seq) || (idx + 1);
       if (seq > maxSeq) maxSeq = seq;
+      const key = `${asset.id}:${seq}`;
+      const existing = existingMap.get(key);
+
+      if (existing) {
+        existing.position.fromArray(entry.position);
+        if (Array.isArray(entry.quaternion) && entry.quaternion.length === 4) {
+          existing.quaternion.fromArray(entry.quaternion);
+        }
+        if (Array.isArray(entry.scale) && entry.scale.length === 3) {
+          existing.scale.fromArray(entry.scale);
+        }
+        if (entry.label) existing.userData.polyforkLabel = entry.label;
+        existing.userData.polyforkFitScale = Math.max(0.02, Number(entry.fitScale) || existing.scale.x || 1);
+        if (Number.isFinite(Number(entry.initialYaw))) {
+          existing.userData.polyforkInitialYaw = Number(entry.initialYaw);
+        }
+        existing.updateMatrixWorld(true);
+        syncAssetSkeletons(existing);
+        restoredCount += 1;
+        return;
+      }
 
       const initScale = Array.isArray(entry.scale) && entry.scale.length === 3 ? entry.scale[0] : 1;
       const pt = new THREE.Vector3().fromArray(entry.position);
@@ -1056,6 +1107,7 @@ export function createPolyforkSceneManager(deps) {
 
       root.add(group);
       items.push(group);
+      restoredCount += 1;
 
       promise
         .then((template) => {
@@ -1075,12 +1127,13 @@ export function createPolyforkSceneManager(deps) {
     });
 
     nextSeq = Math.max(nextSeq, maxSeq + 1);
+    markPreviewDirty?.();
     onStateChange?.();
     if (!skipSave) save();
-    if (!silent && list.length) {
-      flash?.(`已恢复 ${list.length} 个 Polyfork 模型`);
+    if (!silent && restoredCount) {
+      flash?.(`已恢复 ${restoredCount} 个 Polyfork 模型`);
     }
-    return list.length;
+    return restoredCount;
   }
 
   function load(key = 'default') {

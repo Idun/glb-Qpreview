@@ -515,12 +515,10 @@ export function createCameraPreviewGrid(options) {
     const isClean = document.body.classList.contains('clean-preview');
     const leftOpen = !isClean && !document.body.classList.contains('panel-hidden');
     const rightOpen = !isClean && !document.body.classList.contains('storyboard-hidden');
-    const leftEl = document.getElementById('panel');
-    const rightEl = document.getElementById('storyboardPanel');
-    const topEl = document.getElementById('topbar');
-    const leftInset = leftOpen ? (leftEl?.offsetWidth || 296) : 0;
-    const rightInset = rightOpen ? (rightEl?.offsetWidth || 320) : 0;
-    const topInset = isClean ? 0 : (topEl?.offsetHeight || 46);
+    const panelWidth = window.innerWidth <= 820 ? 250 : 296;
+    const leftInset = leftOpen ? panelWidth : 0;
+    const rightInset = rightOpen ? panelWidth : 0;
+    const topInset = isClean ? 0 : 46;
     mainGridStage.style.left = `${leftInset}px`;
     mainGridStage.style.right = `${rightInset}px`;
     mainGridStage.style.top = `${topInset}px`;
@@ -1744,12 +1742,10 @@ export function createCameraPreviewGrid(options) {
     const isClean = document.body.classList.contains('clean-preview');
     const leftOpen = !isClean && !document.body.classList.contains('panel-hidden');
     const rightOpen = !isClean && !document.body.classList.contains('storyboard-hidden');
-    const leftEl = document.getElementById('panel');
-    const rightEl = document.getElementById('storyboardPanel');
-    const topEl = document.getElementById('topbar');
-    const left = leftOpen ? (leftEl?.offsetWidth || 296) : 0;
-    const right = rightOpen ? (rightEl?.offsetWidth || 320) : 0;
-    const top = isClean ? 0 : (topEl?.offsetHeight || 46);
+    const panelWidth = window.innerWidth <= 820 ? 250 : 296;
+    const left = leftOpen ? panelWidth : 0;
+    const right = rightOpen ? panelWidth : 0;
+    const top = isClean ? 0 : 46;
     return {
       left,
       top,

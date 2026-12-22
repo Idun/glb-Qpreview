@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="通用 GLB 预览、分镜布景、AI 分镜对话与截图工作台。" />
+  <meta property="og:title" content="GLB Studio · 通用截图工作台" />
+  <meta property="og:description" content="通用 GLB 预览、分镜布景、AI 分镜对话与截图工作台。" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>GLB Studio · 通用截图工作台</title>
   <link rel="stylesheet" href="/src/style.css" />
@@ -190,11 +193,13 @@
       <span class="qi" data-qi="collapse"></span><span>退出纯净预览</span>
     </button>
 
-    <aside id="panel">
-      <div class="panel-header">
-        <span class="panel-title">场景属性</span>
-      </div>
-      <section class="group">
+    <div class="left-panel-shell" id="leftPanelShell">
+      <aside id="panel">
+        <div class="panel-header">
+          <span class="panel-title">场景属性</span>
+        </div>
+        <div class="panel-scroll" id="panelScroll">
+        <section class="group">
         <h3>模型 <span class="tag" id="modelCount">0</span></h3>
         <button class="btn primary wide" id="btnOpenLocal" title="从本机选择任意 GLB 文件，无需放进源码目录">打开本地 GLB…</button>
         <select id="modelSelect"></select>
@@ -595,10 +600,12 @@
             <label class="row"><span>半径</span><input type="range" id="aoRadius" min="0.05" max="2" step="0.05" value="0.35" /><output id="aoRadiusOut">0.35</output></label>
           </div>
         </div>
-      </section>
-    </aside>
+        </section>
+        </div>
+      </aside>
 
-    <button class="btn ghost icon-only panel-toggle-btn" id="btnTogglePanel" title="收起/展开面板 (Z)"><span class="qi" id="iconTogglePanel" data-qi="sidebar-left-close"></span></button>
+      <button class="btn ghost icon-only panel-toggle-btn" id="btnTogglePanel" title="收起/展开面板 (Z)"><span class="qi" id="iconTogglePanel" data-qi="sidebar-left-close"></span></button>
+    </div>
 
     <div id="hud">
       <div id="readout">

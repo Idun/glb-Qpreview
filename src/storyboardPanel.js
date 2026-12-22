@@ -6,6 +6,7 @@
  * ==========================================================*/
 import { qingIconSvg } from './qingicon.js';
 import { DOLL_JOINT_DEFS, DOLL_POSE_PRESETS } from './articulatedDoll.js';
+import { GAIT_MODES } from './gaitCycle.js';
 import { ALL_CAM_PRESETS, CAM_PICKER_GROUPS } from './cameraPresets.js';
 import {
   CAMERA_MOVE_GROUPS,
@@ -17,6 +18,7 @@ import {
 import { createCustomSelectTrigger, openCustomSelectMenu } from './customSelect.js';
 import { PERSPECTIVE_MAP } from './perspectiveLibrary.js';
 import { createPolyforkTab } from './polyforkTab.js';
+import { createAiStoryboardPanel } from './aiStoryboardPanel.js';
 
 export { CAMERA_MOVE_OPTIONS, CAMERA_MOVE_GROUPS, getCameraMovePrompt, normalizeCameraMove };
 
@@ -553,6 +555,9 @@ export function createStoryboardPanel(options) {
     onApplyRobotPosePreset,
     onSetRobotJoint,
     onResetRobotPose,
+    onSetPropGait,
+    onTogglePropGaitPlay,
+    onBakePropGaitPose,
     onPoseEditorStateChange,
     onPolyforkPreviewDrag,
     onPolyforkDropAsset,
@@ -605,6 +610,7 @@ export function createStoryboardPanel(options) {
   let exportMode = 'sheet'; // 'sheet'（默认：导出分镜图） | 'storyboard'（导出故事版） | 'video'（导出动画序列）
   let activeDragCleanup = null;
   let activeTab = 'shots'; // 'shots' | 'props' | 'polyfork'
+  let panelMode = 'storyboard'; // 'storyboard' | 'ai'
 
   /* ---------- 1. 构建右侧分镜层面板 DOM ---------- */
   const panel = document.createElement('aside');
@@ -613,13 +619,19 @@ export function createStoryboardPanel(options) {
   panel.setAttribute('aria-label', '分镜层');
   panel.innerHTML = `
     <div class="panel-header sb-panel-header">
-      <div class="sb-header-left">
+      <button type="button" class="sb-header-left sb-header-switch is-active" id="sbBackToShotsBtn" title="切回分镜稿面板" aria-pressed="true">
         <span class="panel-title">分镜层</span>
         <span class="sb-header-sep" aria-hidden="true">·</span>
         <span class="sb-count-text" id="sbCountTag">0 镜</span>
-      </div>
+      </button>
+      <button type="button" class="sb-ai-switch-btn" id="sbOpenAiBtn" title="切换到 AI 分镜对话面板" aria-pressed="false">
+        <span class="qi">${qingIconSvg('sparkles')}</span>
+        <span>AI分镜</span>
+      </button>
     </div>
 
+    <div class="sb-view-stage" id="sbViewStage">
+    <div class="sb-view-layer sb-view-main" id="sbMainView" aria-hidden="false">
     <div class="sb-tabs" role="tablist" aria-label="分镜层标签页">
       <button type="button" class="sb-tab-btn is-active" data-sb-tab="shots" role="tab" aria-selected="true">分镜稿</button>
       <button type="button" class="sb-tab-btn" data-sb-tab="props" role="tab" aria-selected="false">
@@ -802,11 +814,47 @@ export function createStoryboardPanel(options) {
                   <input type="range" id="sbPoseAxis3" min="-90" max="90" step="1" value="0" />
                   <output id="sbPoseAxisOut3">0°</output>
                 </label>
+
+                <div class="sb-gait-section" id="sbGaitSection">
+                  <div class="sb-gait-head">
+                    <span class="sb-gait-title">步态骨骼循环</span>
+                    <div class="sb-gait-acts">
+                      <button type="button" class="sb-pose-preset-btn hidden" id="sbGaitPlayBtn" title="暂停或继续当前步态循环">暂停</button>
+                      <button type="button" class="sb-pose-preset-btn is-reset hidden" id="sbGaitBakeBtn" title="将当前瞬时步态定格为可编辑静态姿态">定格</button>
+                    </div>
+                  </div>
+                  <div class="sb-gait-modes" id="sbGaitModes">
+                    ${GAIT_MODES.map((m) => `<button type="button" class="sb-pose-preset-btn" data-gait-mode="${m.key}">${m.label}</button>`).join('')}
+                  </div>
+                  <div class="sb-gait-params hidden" id="sbGaitParams">
+                    <label class="sb-pose-slider-row">
+                      <span class="sb-pose-axis-lbl">步频</span>
+                      <input type="range" id="sbGaitSpeed" min="0.3" max="2.4" step="0.05" value="1.0" />
+                      <output id="sbGaitSpeedOut">1.0x</output>
+                    </label>
+                    <label class="sb-pose-slider-row">
+                      <span class="sb-pose-axis-lbl">摆幅</span>
+                      <input type="range" id="sbGaitAmp" min="0.3" max="1.5" step="0.05" value="1.0" />
+                      <output id="sbGaitAmpOut">1.0</output>
+                    </label>
+                    <label class="sb-pose-slider-row">
+                      <span class="sb-pose-axis-lbl">相位</span>
+                      <input type="range" id="sbGaitPhase" min="0" max="1" step="0.02" value="0" />
+                      <output id="sbGaitPhaseOut">0%</output>
+                    </label>
+                    <label class="sb-gait-sync-row">
+                      <input type="checkbox" id="sbGaitSyncTimeline" />
+                      <span>同步底部动画时间轴</span>
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
         </div>
       </div>
+    </div>
+    </div>
     </div>
   `;
 
@@ -873,6 +921,10 @@ export function createStoryboardPanel(options) {
 
   container.append(panel, toggleBtn, importInput, exportOverlay);
 
+  const elViewStage = panel.querySelector('#sbViewStage');
+  const elMainView = panel.querySelector('#sbMainView');
+  const elBackToShotsBtn = panel.querySelector('#sbBackToShotsBtn');
+  const elOpenAiBtn = panel.querySelector('#sbOpenAiBtn');
   const elTabsBar = panel.querySelector('.sb-tabs');
   const elShotsPane = panel.querySelector('#sbShotsPane');
   const elPropsPane = panel.querySelector('#sbPropsPane');
@@ -897,7 +949,102 @@ export function createStoryboardPanel(options) {
     getTransformMode: getTransformMode || (() => getContext?.()?.transformMode || 'select'),
     onToast,
   });
-  panel.appendChild(polyforkTab.root);
+  elMainView.appendChild(polyforkTab.root);
+
+  const storyboardActionApi = {
+    getShots: () => shots,
+    activateShot,
+    addShotFromSnapshot(shotData, { silent = false } = {}) {
+      if (!shotData || typeof shotData !== 'object') return null;
+      stopPlayback();
+      shots.push(shotData);
+      activeShotId = shotData.id;
+      currentPage = Math.max(0, Math.ceil(shots.length / PAGE_SIZE) - 1);
+      saveShots();
+      renderList();
+      refreshContextStrip();
+      if (!silent) {
+        onToast?.(`已新增分镜 ${padIndex(shots.length - 1)}（${shotData.shotSize}）`);
+      }
+      return shotData;
+    },
+    updateShotByRef(ref, patch = {}) {
+      const idx = typeof ref === 'number' || /^\d+$/.test(String(ref || ''))
+        ? Number(ref) - 1
+        : shots.findIndex((s) => s.id === ref);
+      if (idx < 0 || idx >= shots.length) return null;
+      const target = shots[idx];
+      Object.assign(target, patch);
+      activeShotId = target.id;
+      const targetPage = Math.floor(idx / PAGE_SIZE);
+      if (targetPage !== currentPage) {
+        currentPage = targetPage;
+        renderList();
+      } else {
+        updateShotRowUI(target.id);
+        syncActiveCardUI();
+      }
+      saveShots();
+      refreshContextStrip();
+      return target;
+    },
+    deleteShotByRef(ref) {
+      const idx = typeof ref === 'number' || /^\d+$/.test(String(ref || ''))
+        ? Number(ref) - 1
+        : shots.findIndex((s) => s.id === ref);
+      if (idx < 0 || idx >= shots.length) return false;
+      stopPlayback();
+      const [removed] = shots.splice(idx, 1);
+      if (activeShotId === removed?.id) activeShotId = null;
+      const totalPages = Math.max(1, Math.ceil(shots.length / PAGE_SIZE));
+      if (currentPage >= totalPages) currentPage = totalPages - 1;
+      saveShots();
+      renderList();
+      refreshContextStrip();
+      return true;
+    },
+    clearAllShotsDirect() {
+      stopPlayback();
+      shots = [];
+      activeShotId = null;
+      currentPage = 0;
+      saveShots();
+      renderList();
+      refreshContextStrip();
+    },
+  };
+
+  const aiStoryboardPanel = createAiStoryboardPanel({
+    getContext,
+    getShots: () => shots,
+    storyboardApi: storyboardActionApi,
+    onToast,
+  });
+  elViewStage.appendChild(aiStoryboardPanel.root);
+
+  function setPanelMode(nextMode) {
+    const mode = nextMode === 'ai' ? 'ai' : 'storyboard';
+    panelMode = mode;
+    const isAi = mode === 'ai';
+    panel.classList.toggle('is-ai-mode', isAi);
+    elMainView?.setAttribute('aria-hidden', isAi ? 'true' : 'false');
+    aiStoryboardPanel.root.setAttribute('aria-hidden', isAi ? 'false' : 'true');
+    elBackToShotsBtn?.classList.toggle('is-active', !isAi);
+    elBackToShotsBtn?.setAttribute('aria-pressed', !isAi ? 'true' : 'false');
+    elOpenAiBtn?.classList.toggle('is-active', isAi);
+    elOpenAiBtn?.setAttribute('aria-pressed', isAi ? 'true' : 'false');
+    if (isAi) {
+      aiStoryboardPanel.onActivate();
+    }
+  }
+
+  elBackToShotsBtn?.addEventListener('click', () => {
+    setPanelMode('storyboard');
+  });
+
+  elOpenAiBtn?.addEventListener('click', () => {
+    setPanelMode(panelMode === 'ai' ? 'storyboard' : 'ai');
+  });
 
   function syncPolyforkTabCount() {
     const cnt = Number(getPolyforkPlacedAssets?.()?.length || 0);
@@ -969,6 +1116,17 @@ export function createStoryboardPanel(options) {
   const elPoseAxisLbl3 = panel.querySelector('#sbPoseAxisLbl3');
   const elPoseAxis3 = panel.querySelector('#sbPoseAxis3');
   const elPoseAxisOut3 = panel.querySelector('#sbPoseAxisOut3');
+  const elGaitPlayBtn = panel.querySelector('#sbGaitPlayBtn');
+  const elGaitBakeBtn = panel.querySelector('#sbGaitBakeBtn');
+  const elGaitModes = panel.querySelector('#sbGaitModes');
+  const elGaitParams = panel.querySelector('#sbGaitParams');
+  const elGaitSpeed = panel.querySelector('#sbGaitSpeed');
+  const elGaitSpeedOut = panel.querySelector('#sbGaitSpeedOut');
+  const elGaitAmp = panel.querySelector('#sbGaitAmp');
+  const elGaitAmpOut = panel.querySelector('#sbGaitAmpOut');
+  const elGaitPhase = panel.querySelector('#sbGaitPhase');
+  const elGaitPhaseOut = panel.querySelector('#sbGaitPhaseOut');
+  const elGaitSyncTimeline = panel.querySelector('#sbGaitSyncTimeline');
   const elFocusSubject = panel.querySelector('#sbFocusSubject');
   const elFocusLens = panel.querySelector('#sbFocusLens');
   const elQuickFraming = panel.querySelector('#sbQuickFraming');
@@ -1038,6 +1196,7 @@ export function createStoryboardPanel(options) {
       }
     }
     onShotsMutated?.(shots);
+    aiStoryboardPanel.syncContextHint();
   }
 
   function loadShotsForKey(key) {
@@ -1214,6 +1373,32 @@ export function createStoryboardPanel(options) {
     bindAxisRow(elPoseAxisRow3, elPoseAxisLbl3, elPoseAxis3, elPoseAxisOut3, def.axes[2], false);
   }
 
+  function syncGaitControls(gaitObj = null) {
+    const mode = gaitObj?.mode && GAIT_MODES.some((m) => m.key === gaitObj.mode) ? gaitObj.mode : 'off';
+    const active = mode !== 'off';
+    const isPlaying = gaitObj?.isPlaying !== false;
+    elGaitModes?.querySelectorAll('[data-gait-mode]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.gaitMode === mode);
+    });
+    elGaitParams?.classList.toggle('hidden', !active);
+    elGaitPlayBtn?.classList.toggle('hidden', !active);
+    elGaitBakeBtn?.classList.toggle('hidden', !active);
+    if (elGaitPlayBtn) {
+      elGaitPlayBtn.textContent = isPlaying ? '暂停' : '播放';
+      elGaitPlayBtn.classList.toggle('is-active', !isPlaying);
+    }
+    const spd = Number(gaitObj?.speed ?? 1.0);
+    if (elGaitSpeed && document.activeElement !== elGaitSpeed) elGaitSpeed.value = String(spd);
+    if (elGaitSpeedOut) elGaitSpeedOut.textContent = `${spd.toFixed(1)}x`;
+    const amp = Number(gaitObj?.amplitude ?? 1.0);
+    if (elGaitAmp && document.activeElement !== elGaitAmp) elGaitAmp.value = String(amp);
+    if (elGaitAmpOut) elGaitAmpOut.textContent = amp.toFixed(2);
+    const phase = Number(gaitObj?.phaseOffset ?? 0);
+    if (elGaitPhase && document.activeElement !== elGaitPhase) elGaitPhase.value = String(phase);
+    if (elGaitPhaseOut) elGaitPhaseOut.textContent = `${Math.round(phase * 100)}%`;
+    if (elGaitSyncTimeline) elGaitSyncTimeline.checked = Boolean(gaitObj?.syncTimeline);
+  }
+
   function refreshContextStrip() {
     const ctx = getContext?.();
     if (!ctx) return;
@@ -1265,6 +1450,7 @@ export function createStoryboardPanel(options) {
       elPosePanel.classList.toggle('hidden', !(isPoseable && poseEditorOpen));
       if (isPoseable && poseEditorOpen) {
         syncPoseControls(ctx.selectedPropPose, ctx.selectedPropStyle);
+        syncGaitControls(ctx.selectedPropGait);
       }
     } else {
       poseEditorOpen = false;
@@ -3136,6 +3322,7 @@ export function createStoryboardPanel(options) {
     collapsed = Boolean(next);
     writeCollapsedPref(collapsed);
     document.body.classList.toggle('storyboard-hidden', collapsed);
+    panel.inert = collapsed;
     toggleBtn.innerHTML = `<span class="qi">${qingIconSvg(collapsed ? 'sidebar-right-open' : 'sidebar-right-close')}</span>`;
   }
 
@@ -3232,6 +3419,43 @@ export function createStoryboardPanel(options) {
     const axis = elPoseAxis3.dataset.axis || 'y';
     elPoseAxisOut3.textContent = `${Math.round(val)}°`;
     onSetRobotJoint?.(activeJointKey, axis, val);
+  });
+
+  elGaitModes?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-gait-mode]');
+    if (!btn) return;
+    onSetPropGait?.({ mode: btn.dataset.gaitMode || 'off' }, { recordHistory: true });
+    const ctx = getContext?.();
+    syncGaitControls(ctx?.selectedPropGait);
+  });
+  elGaitPlayBtn?.addEventListener('click', () => {
+    onTogglePropGaitPlay?.();
+    const ctx = getContext?.();
+    syncGaitControls(ctx?.selectedPropGait);
+  });
+  elGaitBakeBtn?.addEventListener('click', () => {
+    onBakePropGaitPose?.();
+    const ctx = getContext?.();
+    syncPoseControls(ctx?.selectedPropPose, ctx?.selectedPropStyle);
+    syncGaitControls(ctx?.selectedPropGait);
+  });
+  elGaitSpeed?.addEventListener('input', () => {
+    const val = Number(elGaitSpeed.value) || 1.0;
+    if (elGaitSpeedOut) elGaitSpeedOut.textContent = `${val.toFixed(1)}x`;
+    onSetPropGait?.({ speed: val });
+  });
+  elGaitAmp?.addEventListener('input', () => {
+    const val = Number(elGaitAmp.value) || 1.0;
+    if (elGaitAmpOut) elGaitAmpOut.textContent = val.toFixed(2);
+    onSetPropGait?.({ amplitude: val });
+  });
+  elGaitPhase?.addEventListener('input', () => {
+    const val = Number(elGaitPhase.value) || 0;
+    if (elGaitPhaseOut) elGaitPhaseOut.textContent = `${Math.round(val * 100)}%`;
+    onSetPropGait?.({ phaseOffset: val });
+  });
+  elGaitSyncTimeline?.addEventListener('change', (e) => {
+    onSetPropGait?.({ syncTimeline: Boolean(e.target.checked) }, { recordHistory: true });
   });
 
   elPropCard.addEventListener('pointerdown', (e) => {
@@ -3514,6 +3738,7 @@ export function createStoryboardPanel(options) {
       currentPage = 0;
       renderList();
       refreshContextStrip();
+      aiStoryboardPanel.setModelKey(modelKey);
     },
     addCurrentShot,
     activateShot,
@@ -3528,6 +3753,10 @@ export function createStoryboardPanel(options) {
     },
     getActiveTab: () => activeTab,
     setActiveTab,
+    getPanelMode: () => panelMode,
+    setPanelMode,
+    getAiPanel: () => aiStoryboardPanel,
+    ...storyboardActionApi,
     refreshPolyforkPlacedList() {
       polyforkTab.refreshPlacedList();
       syncPolyforkTabCount();
@@ -3650,6 +3879,7 @@ export function createStoryboardPanel(options) {
       revokeExportUrl();
       revokeExportVideoUrl();
       polyforkTab.dispose();
+      aiStoryboardPanel.dispose();
       panel.remove();
       toggleBtn.remove();
       importInput.remove();
