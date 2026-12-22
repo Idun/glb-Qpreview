@@ -10,6 +10,7 @@
     "preview": "vite preview --port 5180"
   },
   "dependencies": {
+    "mp4-muxer": "^5.2.2",
     "three": "^0.169.0"
   },
   "devDependencies": {

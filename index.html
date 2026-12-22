@@ -47,12 +47,19 @@
         </div>
         <button type="button" class="tb-pill-btn" id="btnTransformSpace" title="切换世界/局部坐标系">世界坐标</button>
         <span class="tb-sep" aria-hidden="true"></span>
+        <button type="button" class="tb-pill-btn tb-menu-trigger" id="btnHistoryMenu" aria-haspopup="menu" aria-expanded="false" title="撤销与重做">
+          <svg class="tb-hist-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 6.5H2.5v-3"/><path d="M2.8 6.4A5.5 5.5 0 1 1 4.2 12"/></svg>
+          <span>历史</span>
+          <span class="tb-menu-chev" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5 9 4.5"/></svg></span>
+        </button>
+        <span class="tb-sep" aria-hidden="true"></span>
         <div class="tb-toggles">
-          <button type="button" class="tb-pill-btn" id="btnToggleGrid" title="显示/隐藏地面网格"><span class="qi" data-qi="layout-grid"></span><span>网格</span></button>
-          <button type="button" class="tb-pill-btn" id="btnToggleAxes" title="显示/隐藏三维轴向"><span class="qi" data-qi="axis-3d"></span><span>轴向</span></button>
-          <button type="button" class="tb-pill-btn" id="btnToggleBbox" title="显示/隐藏包围盒"><span class="qi" data-qi="selection"></span><span>包围盒</span></button>
-          <button type="button" class="tb-pill-btn" id="btnToggleSkeleton" title="显示/隐藏骨骼"><span class="qi" data-qi="bone"></span><span>骨骼</span></button>
-          <button type="button" class="tb-pill-btn" id="btnToggleWireframe" title="切换线框渲染"><span class="qi" data-qi="layout-grid-9"></span><span>线框</span></button>
+          <button type="button" class="tb-pill-btn tb-menu-trigger" id="btnDisplayMenu" aria-haspopup="menu" aria-expanded="false" title="辅助显示（网格 / 轴向 / 包围盒 / 骨骼 / 线框）">
+            <span class="qi" data-qi="layout-grid"></span>
+            <span>显示</span>
+            <span class="tb-menu-badge hidden" id="displayMenuBadge">0</span>
+            <span class="tb-menu-chev" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5 9 4.5"/></svg></span>
+          </button>
           <button type="button" class="tb-pill-btn" id="btnToggleMaterial" aria-haspopup="true" aria-expanded="false" title="切换材质显示模式"><span class="qi" data-qi="material-sphere"></span><span>材质</span></button>
           <span class="tb-sep" aria-hidden="true"></span>
           <button type="button" class="tb-pill-btn" id="btnToggleAutoOrbit" data-tip="模型自动环绕旋转" data-key="O" aria-label="自动环绕 (O)" aria-pressed="false"><span class="qi" data-qi="orbit"></span><span>自动环绕</span></button>
@@ -69,30 +76,84 @@
       </div>
     </header>
 
-    <div class="mat-popover hidden" id="materialPopover" role="menu" aria-label="场景材质模式">
-      <button type="button" class="mat-mode-btn on" data-matmode="original" role="menuitemradio" aria-checked="true" title="原始材质颜色（仅作用于场景）">
-        <span class="qi" data-qi="material-sphere"></span>
-        <span class="mat-lbl">原始</span>
+    <div class="mat-popover hidden" id="materialPopover" role="menu" aria-label="材质显示模式">
+      <div class="mat-modes-row">
+        <button type="button" class="mat-mode-btn on" data-matmode="original" role="menuitemradio" aria-checked="true" title="原始材质颜色">
+          <span class="qi" data-qi="material-sphere"></span>
+          <span class="mat-lbl">原始</span>
+        </button>
+        <button type="button" class="mat-mode-btn" data-matmode="idcolor" role="menuitemradio" aria-checked="false" title="随机分色（再次点击可换一组）">
+          <span class="qi" data-qi="mat-idcolor"></span>
+          <span class="mat-lbl">分色</span>
+        </button>
+        <button type="button" class="mat-mode-btn" data-matmode="depth" role="menuitemradio" aria-checked="false" title="深度图 · 近白远黑">
+          <span class="qi" data-qi="mat-depth"></span>
+          <span class="mat-lbl">深度</span>
+        </button>
+        <button type="button" class="mat-mode-btn" data-matmode="hologram" role="menuitemradio" aria-checked="false" title="全息网格">
+          <span class="qi" data-qi="mat-hologram"></span>
+          <span class="mat-lbl">全息</span>
+        </button>
+        <button type="button" class="mat-mode-btn" data-matmode="glass" role="menuitemradio" aria-checked="false" title="半透明玻璃">
+          <span class="qi" data-qi="mat-glass"></span>
+          <span class="mat-lbl">玻璃</span>
+        </button>
+        <button type="button" class="mat-mode-btn" data-matmode="brushed" role="menuitemradio" aria-checked="false" title="金属拉丝">
+          <span class="qi" data-qi="mat-brushed"></span>
+          <span class="mat-lbl">拉丝</span>
+        </button>
+      </div>
+      <div class="mat-scope-row" role="group" aria-label="材质作用范围">
+        <span class="mat-scope-lbl">应用于</span>
+        <label class="mat-scope-chk" title="将材质模式应用于场景模型">
+          <input type="checkbox" id="chkMatScopeScene" checked />
+          <span>场景</span>
+        </label>
+        <label class="mat-scope-chk" title="勾选后人物与单人模型材质一同跟随切换">
+          <input type="checkbox" id="chkMatScopeCharacter" />
+          <span>人物</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="tb-vert-popover hidden" id="historyPopover" role="menu" aria-label="撤销与重做">
+      <button type="button" class="tb-vert-item" id="btnUndo" role="menuitem" title="撤销 (Ctrl+Z)" aria-label="撤销 (Ctrl+Z)" disabled>
+        <svg class="tb-hist-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 6.5H2.5v-3"/><path d="M2.8 6.4A5.5 5.5 0 1 1 4.2 12"/></svg>
+        <span class="tb-vert-lbl">撤销</span>
+        <span class="tb-vert-kbd">Ctrl+Z</span>
       </button>
-      <button type="button" class="mat-mode-btn" data-matmode="idcolor" role="menuitemradio" aria-checked="false" title="随机分色（仅作用于场景，再次点击可换一组）">
-        <span class="qi" data-qi="mat-idcolor"></span>
-        <span class="mat-lbl">分色</span>
+      <button type="button" class="tb-vert-item" id="btnRedo" role="menuitem" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" aria-label="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled>
+        <svg class="tb-hist-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 6.5h3v-3"/><path d="M13.2 6.4a5.5 5.5 0 1 0-1.4 5.6"/></svg>
+        <span class="tb-vert-lbl">重做</span>
+        <span class="tb-vert-kbd">Ctrl+Y</span>
       </button>
-      <button type="button" class="mat-mode-btn" data-matmode="depth" role="menuitemradio" aria-checked="false" title="深度图 · 近白远黑（仅作用于场景）">
-        <span class="qi" data-qi="mat-depth"></span>
-        <span class="mat-lbl">深度</span>
+    </div>
+
+    <div class="tb-vert-popover hidden" id="displayPopover" role="menu" aria-label="辅助显示">
+      <button type="button" class="tb-vert-item" id="btnToggleGrid" role="menuitemcheckbox" aria-checked="false" title="显示/隐藏地面网格">
+        <span class="qi" data-qi="layout-grid"></span>
+        <span class="tb-vert-lbl">网格</span>
+        <span class="tb-vert-state" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mat-mode-btn" data-matmode="hologram" role="menuitemradio" aria-checked="false" title="全息网格（仅作用于场景）">
-        <span class="qi" data-qi="mat-hologram"></span>
-        <span class="mat-lbl">全息</span>
+      <button type="button" class="tb-vert-item" id="btnToggleAxes" role="menuitemcheckbox" aria-checked="false" title="显示/隐藏三维轴向">
+        <span class="qi" data-qi="axis-3d"></span>
+        <span class="tb-vert-lbl">轴向</span>
+        <span class="tb-vert-state" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mat-mode-btn" data-matmode="glass" role="menuitemradio" aria-checked="false" title="半透明玻璃（仅作用于场景）">
-        <span class="qi" data-qi="mat-glass"></span>
-        <span class="mat-lbl">玻璃</span>
+      <button type="button" class="tb-vert-item" id="btnToggleBbox" role="menuitemcheckbox" aria-checked="false" title="显示/隐藏包围盒">
+        <span class="qi" data-qi="selection"></span>
+        <span class="tb-vert-lbl">包围盒</span>
+        <span class="tb-vert-state" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mat-mode-btn" data-matmode="brushed" role="menuitemradio" aria-checked="false" title="金属拉丝（仅作用于场景）">
-        <span class="qi" data-qi="mat-brushed"></span>
-        <span class="mat-lbl">拉丝</span>
+      <button type="button" class="tb-vert-item" id="btnToggleSkeleton" role="menuitemcheckbox" aria-checked="false" title="显示/隐藏骨骼">
+        <span class="qi" data-qi="bone"></span>
+        <span class="tb-vert-lbl">骨骼</span>
+        <span class="tb-vert-state" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="tb-vert-item" id="btnToggleWireframe" role="menuitemcheckbox" aria-checked="false" title="切换线框渲染">
+        <span class="qi" data-qi="layout-grid-9"></span>
+        <span class="tb-vert-lbl">线框</span>
+        <span class="tb-vert-state" aria-hidden="true"></span>
       </button>
     </div>
 
@@ -278,8 +339,37 @@
             <option value="doll">细腻多关节白模</option>
           </select>
         </label>
+        <label class="row">
+          <span>随机预设</span>
+          <select id="agentRandomPreset" class="agent-style-select">
+            <option value="uniform">整齐标准</option>
+            <option value="office">职场通勤</option>
+            <option value="street" selected>街头百态</option>
+            <option value="family">亲子漫步</option>
+            <option value="exhibition">展馆观展</option>
+            <option value="squad">结伴出游</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <label class="row">
+          <span>几人结伴</span>
+          <select id="agentGroupMode" class="agent-style-select">
+            <option value="none">各自独行</option>
+            <option value="pair">两人结伴</option>
+            <option value="trio">三人同行</option>
+            <option value="quad">四人小队</option>
+            <option value="random" selected>随机结伴（1–4人）</option>
+          </select>
+        </label>
+        <div class="agent-rand-grid" id="agentRandGrid" role="group" aria-label="人物随机属性">
+          <label class="check"><input type="checkbox" id="chkAgentRandHeight" checked /><span>高矮随机</span></label>
+          <label class="check"><input type="checkbox" id="chkAgentRandBuild" checked /><span>胖瘦随机</span></label>
+          <label class="check"><input type="checkbox" id="chkAgentRandGender" checked /><span>男女随机</span></label>
+          <label class="check"><input type="checkbox" id="chkAgentRandAge" checked /><span>老幼随机</span></label>
+        </div>
+        <div class="agent-plan-summary" id="agentPlanSummary">当前 6 人：随机结伴 · 高矮/胖瘦/男女/老幼随机</div>
         <div class="btnrow"><button class="btn" id="btnRerollAgents">重新随机走动</button></div>
-        <p class="hint">打开即有角色走动；取消勾选可隐藏。通用层：长方体身体 + 球头，自动采样可行走区域，随机起坐、走向不同位置、到站停顿，不绕墙转圈。支持下拉切换人物形象样式；不针对任何模型写死坐标；URL 可用 <code>?agents=5</code>。</p>
+        <p class="hint">自动记忆所选样式与随机方案，可一键切换预设或组合高矮胖瘦、男女老幼与几人结伴。URL 可用 <code>?agents=5</code>。</p>
       </section>
 
       <section class="group">
@@ -535,6 +625,8 @@
             <h4>轨道 / 工具快捷键</h4>
             <p>轨道模式：左键旋转 · 右键平移 · 滚轮前后移动</p>
             <p>W / G / R / S — 选择 / 移动 / 旋转 / 缩放（Blender 一致）</p>
+            <p>Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) — 撤销 / 重做</p>
+            <p>Space — 播放 / 暂停底部动画时间轴 · T — 收起 / 展开时间轴</p>
             <p>V — 开启 / 关闭右下角机位预览图</p>
             <p>X — 互换主视窗与四机位视图 · H — 收起 / 展开导演视图</p>
             <p>O — 开启 / 关闭模型自动环绕旋转</p>

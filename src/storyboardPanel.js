@@ -16,6 +16,7 @@ import {
 } from './cameraMoves.js';
 import { createCustomSelectTrigger, openCustomSelectMenu } from './customSelect.js';
 import { PERSPECTIVE_MAP } from './perspectiveLibrary.js';
+import { createPolyforkTab } from './polyforkTab.js';
 
 export { CAMERA_MOVE_OPTIONS, CAMERA_MOVE_GROUPS, getCameraMovePrompt, normalizeCameraMove };
 
@@ -546,12 +547,31 @@ export function createStoryboardPanel(options) {
     onCancelPropDrag,
     onClearProps,
     onRemoveSelectedProp,
+    onSelectPlacedProp,
     onSetTransformMode,
     onSnapSelectedPropToGround,
     onApplyRobotPosePreset,
     onSetRobotJoint,
     onResetRobotPose,
     onPoseEditorStateChange,
+    onPolyforkPreviewDrag,
+    onPolyforkDropAsset,
+    onPolyforkCancelDrag,
+    getPolyforkPlacedAssets,
+    onPolyforkSelectPlaced,
+    onPolyforkAdaptPlaced,
+    onPolyforkSnapPlaced,
+    onPolyforkRemovePlaced,
+    onPolyforkClearPlaced,
+    onPolyforkResetTransform,
+    onPolyforkChangeTransform,
+    onPolyforkTransformStart,
+    onPolyforkTransformCommit,
+    getTransformMode,
+    onRequestPreviewToggle,
+    onShotsMutated,
+    onShotSelected,
+    onExportAnimationMp4,
     onToast,
   } = options;
 
@@ -577,9 +597,14 @@ export function createStoryboardPanel(options) {
   let playIndex = 0;
   let exportBlob = null;
   let exportUrl = '';
+  let exportVideoBlob = null;
+  let exportVideoUrl = '';
+  let exportVideoExt = 'mp4';
+  let exportAbortCtrl = null;
   let exportScope = 'all';
-  let exportMode = 'sheet'; // 'sheet'（默认：导出分镜图） | 'storyboard'（导出故事版）
+  let exportMode = 'sheet'; // 'sheet'（默认：导出分镜图） | 'storyboard'（导出故事版） | 'video'（导出动画序列）
   let activeDragCleanup = null;
+  let activeTab = 'shots'; // 'shots' | 'props' | 'polyfork'
 
   /* ---------- 1. 构建右侧分镜层面板 DOM ---------- */
   const panel = document.createElement('aside');
@@ -595,105 +620,20 @@ export function createStoryboardPanel(options) {
       </div>
     </div>
 
+    <div class="sb-tabs" role="tablist" aria-label="分镜层标签页">
+      <button type="button" class="sb-tab-btn is-active" data-sb-tab="shots" role="tab" aria-selected="true">分镜稿</button>
+      <button type="button" class="sb-tab-btn" data-sb-tab="props" role="tab" aria-selected="false">
+        <span>单人模型</span>
+        <span class="sb-tab-count hidden" id="sbPropTabCount"></span>
+      </button>
+      <button type="button" class="sb-tab-btn" data-sb-tab="polyfork" role="tab" aria-selected="false">
+        <span>在线模型</span>
+        <span class="sb-tab-count hidden" id="sbPolyforkCount"></span>
+      </button>
+    </div>
+
+    <div class="sb-tab-pane" id="sbShotsPane" role="tabpanel" aria-label="分镜稿">
     <div class="sb-toolbar">
-      <div class="sb-prop-box" id="sbPropBox">
-        <div class="sb-prop-head">
-          <div class="sb-prop-title-wrap">
-            <button type="button" class="dir-slot-collapse sb-prop-collapse" id="sbPropCollapseBtn" title="收起/展开单人模型表单" aria-expanded="true">
-              ${qingIconSvg('chevron-down-s')}
-            </button>
-            <span class="sb-prop-title" id="sbPropTitle">单人模型</span>
-            <span class="sb-prop-count hidden" id="sbPropCount"></span>
-          </div>
-          <div class="sb-prop-head-tools">
-            <select id="sbPropStyle" class="sb-prop-style" title="选择可拖入场景的单个人物样式">
-              ${PROP_STYLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
-            </select>
-            <button type="button" class="sb-act-btn is-danger hidden" id="sbPropClearBtn" title="清空已放入的人物模型">
-              ${qingIconSvg('trash')}
-            </button>
-          </div>
-        </div>
-
-        <div class="sb-prop-body" id="sbPropBody">
-          <div class="sb-prop-traits">
-            <select id="sbPropRole" class="sb-prop-trait" title="选择男女或儿童（默认男性）">
-              ${PROP_ROLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
-            </select>
-            <select id="sbPropHeight" class="sb-prop-trait" title="选择人物高矮">
-              ${PROP_HEIGHT_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
-            </select>
-            <select id="sbPropBuild" class="sb-prop-trait" title="选择人物胖瘦">
-              ${PROP_BUILD_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
-            </select>
-          </div>
-
-          <div class="sb-prop-palette-row" role="group" aria-label="人物模型颜色调色盘">
-            <span class="sb-prop-palette-label">配色</span>
-            <div class="sb-prop-swatches" id="sbPropSwatches">
-              <button type="button" class="sb-swatch-auto is-active" id="sbPropColorAuto" title="自动配色（未指定特定颜色时，每次拖入自动与前面的模型区分颜色）">自动</button>
-              ${PROP_COLOR_PALETTE.map((c) => `
-                <button type="button" class="sb-color-swatch" data-color="${c.hex}" title="${c.label} (${c.hex})" style="background:${c.hex}" aria-label="${c.label}"></button>
-              `).join('')}
-              <label class="sb-swatch-custom" id="sbPropCustomWrap" title="打开调色盘自选任意颜色">
-                <span class="sb-swatch-custom-dot" id="sbPropCustomDot"></span>
-                <input type="color" id="sbPropColorPicker" value="#ff8326" aria-label="自选人物模型颜色" />
-              </label>
-            </div>
-          </div>
-
-          <div class="sb-prop-card" id="sbPropCard" role="button" tabindex="0" title="按住拖入左侧 3D 场景松开即可摆放位置（或点击快速放入）">
-            <div class="sb-prop-thumb" id="sbPropThumb">${propStyleSvg(PROP_STYLE_OPTIONS[0].key)}</div>
-            <div class="sb-prop-meta">
-              <div class="sb-prop-name" id="sbPropName">${PROP_STYLE_OPTIONS[0].label} · 标准男性</div>
-              <div class="sb-prop-hint" id="sbPropHint">按住拖入场景 · 自动区分配色</div>
-            </div>
-            <span class="qi sb-prop-grip" aria-hidden="true">${qingIconSvg('grip')}</span>
-          </div>
-
-          <div class="sb-prop-selected-bar hidden" id="sbPropSelectedBar">
-            <div class="sb-prop-selected-top">
-              <span class="sb-prop-selected-name" id="sbPropSelectedName"></span>
-              <div class="sb-prop-selected-acts">
-                <button type="button" class="sb-prop-mini-btn hidden" id="sbPropPoseBtn" title="调整关节机器人四肢与头部姿势">调姿势</button>
-                <button type="button" class="sb-prop-mini-btn" id="sbPropSnapBtn" title="吸附到地平线地面">落地</button>
-                <button type="button" class="sb-prop-mini-btn" id="sbPropMoveBtn" title="移动选中人物 (G)">移动</button>
-                <button type="button" class="sb-prop-mini-btn" id="sbPropRotBtn" title="旋转朝向 (R)">旋转</button>
-                <button type="button" class="sb-prop-mini-btn is-danger" id="sbPropDelBtn" title="删除选中人物 (Delete)">删除</button>
-              </div>
-            </div>
-
-            <div class="sb-pose-panel hidden" id="sbPosePanel">
-              <div class="sb-pose-presets" id="sbPosePresets">
-                ${ROBOT_POSE_PRESETS.map((p) => `<button type="button" class="sb-pose-preset-btn" data-pose-key="${p.key}">${p.label}</button>`).join('')}
-              </div>
-              <div class="sb-pose-joint-row">
-                <span class="sb-pose-joint-lbl">关节</span>
-                <select id="sbPoseJointSelect" class="sb-pose-joint-select" title="选择要调整的模型关节（也可直接点击 3D 肢体）">
-                  ${ROBOT_JOINT_DEFS.map((j) => `<option value="${j.key}">${j.label}</option>`).join('')}
-                </select>
-                <button type="button" class="sb-pose-preset-btn is-reset" id="sbPoseResetBtn" title="重置所有关节到默认站立姿势">重置</button>
-              </div>
-              <label class="sb-pose-slider-row" id="sbPoseAxisRow1">
-                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl1">角度</span>
-                <input type="range" id="sbPoseAxis1" min="-165" max="165" step="1" value="0" />
-                <output id="sbPoseAxisOut1">0°</output>
-              </label>
-              <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow2">
-                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl2">外展</span>
-                <input type="range" id="sbPoseAxis2" min="-45" max="145" step="1" value="0" />
-                <output id="sbPoseAxisOut2">0°</output>
-              </label>
-              <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow3">
-                <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl3">旋转</span>
-                <input type="range" id="sbPoseAxis3" min="-90" max="90" step="1" value="0" />
-                <output id="sbPoseAxisOut3">0°</output>
-              </label>
-            </div>
-          </div>
-        </div>
-      </div>
-
       <div class="sb-focus-bar">
         <span class="sb-focus-subject" id="sbFocusSubject">焦点: 整场景</span>
         <span class="sb-focus-lens" id="sbFocusLens">24mm · 全景</span>
@@ -742,9 +682,10 @@ export function createStoryboardPanel(options) {
 
     <div class="sb-footer">
       <div class="sb-footer-export-row">
-        <select id="sbExportModeSel" class="sb-export-mode-sel" aria-label="导出样式" title="选择导出分镜图（传统双栏表格）或导出故事版（2×2 画面分镜板）">
+        <select id="sbExportModeSel" class="sb-export-mode-sel" aria-label="导出样式" title="选择导出分镜图、故事版或动画序列 MP4">
           <option value="sheet">导出分镜图</option>
           <option value="storyboard">导出故事版</option>
+          <option value="video">导出动画序列</option>
         </select>
         <button type="button" class="btn primary sb-export-btn" id="sbExportBtn" title="生成传统双栏分镜稿长图预览与下载">
           <span class="qi">${qingIconSvg('download')}</span>
@@ -755,6 +696,116 @@ export function createStoryboardPanel(options) {
         <button type="button" class="btn ghost sb-json-btn" id="sbExportJsonBtn" title="一键导出所有模型已保存的分镜 JSON 配置文件">导出配置</button>
         <button type="button" class="btn ghost sb-json-btn" id="sbImportJsonBtn" title="导入分镜 JSON 配置文件">导入</button>
         <button type="button" class="btn ghost sb-clear-btn" id="sbClearBtn" title="清空当前模型分镜">清空</button>
+      </div>
+    </div>
+    </div>
+
+    <div class="sb-tab-pane sb-prop-pane hidden" id="sbPropsPane" role="tabpanel" aria-label="单人模型">
+      <div class="sb-prop-pane-inner">
+        <div class="sb-prop-box" id="sbPropBox">
+          <div class="sb-prop-head">
+            <div class="sb-prop-title-wrap">
+              <span class="sb-prop-title" id="sbPropTitle">单人模型</span>
+              <span class="sb-prop-count hidden" id="sbPropCount"></span>
+            </div>
+            <div class="sb-prop-head-tools">
+              <select id="sbPropStyle" class="sb-prop-style" title="选择可拖入场景的单个人物样式">
+                ${PROP_STYLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+              </select>
+              <button type="button" class="sb-act-btn is-danger hidden" id="sbPropClearBtn" title="清空已放入的人物模型">
+                ${qingIconSvg('trash')}
+              </button>
+            </div>
+          </div>
+
+          <div class="sb-prop-body" id="sbPropBody">
+            <div class="sb-prop-traits">
+              <select id="sbPropRole" class="sb-prop-trait" title="选择男女或儿童（默认男性）">
+                ${PROP_ROLE_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+              </select>
+              <select id="sbPropHeight" class="sb-prop-trait" title="选择人物高矮">
+                ${PROP_HEIGHT_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+              </select>
+              <select id="sbPropBuild" class="sb-prop-trait" title="选择人物胖瘦">
+                ${PROP_BUILD_OPTIONS.map((item) => `<option value="${item.key}">${item.label}</option>`).join('')}
+              </select>
+            </div>
+
+            <div class="sb-prop-palette-row" role="group" aria-label="人物模型颜色调色盘">
+              <span class="sb-prop-palette-label">配色</span>
+              <div class="sb-prop-swatches" id="sbPropSwatches">
+                <button type="button" class="sb-swatch-auto is-active" id="sbPropColorAuto" title="自动配色（未指定特定颜色时，每次拖入自动与前面的模型区分颜色）">自动</button>
+                ${PROP_COLOR_PALETTE.map((c) => `
+                  <button type="button" class="sb-color-swatch" data-color="${c.hex}" title="${c.label} (${c.hex})" style="background:${c.hex}" aria-label="${c.label}"></button>
+                `).join('')}
+                <label class="sb-swatch-custom" id="sbPropCustomWrap" title="打开调色盘自选任意颜色">
+                  <span class="sb-swatch-custom-dot" id="sbPropCustomDot"></span>
+                  <input type="color" id="sbPropColorPicker" value="#ff8326" aria-label="自选人物模型颜色" />
+                </label>
+              </div>
+            </div>
+
+            <div class="sb-prop-card" id="sbPropCard" role="button" tabindex="0" title="按住拖入左侧 3D 场景松开即可摆放位置（或点击快速放入）">
+              <div class="sb-prop-thumb" id="sbPropThumb">${propStyleSvg(PROP_STYLE_OPTIONS[0].key)}</div>
+              <div class="sb-prop-meta">
+                <div class="sb-prop-name" id="sbPropName">${PROP_STYLE_OPTIONS[0].label} · 标准男性</div>
+                <div class="sb-prop-hint" id="sbPropHint">按住拖入场景 · 自动区分配色</div>
+              </div>
+              <span class="qi sb-prop-grip" aria-hidden="true">${qingIconSvg('grip')}</span>
+            </div>
+
+            <div class="sb-prop-placed-section" id="sbPropPlacedSection">
+              <div class="sb-prop-placed-head">
+                <span class="sb-prop-placed-title" id="sbPropPlacedTitle">场景中的单人模型</span>
+                <span class="sb-prop-placed-hint">点选定位场景模型</span>
+              </div>
+              <div class="sb-prop-placed-list" id="sbPropPlacedList" role="listbox" aria-label="场景中的单人模型列表">
+                <div class="sb-prop-placed-empty">当前场景暂无单人模型，可拖动上方卡片放入</div>
+              </div>
+            </div>
+
+            <div class="sb-prop-selected-bar hidden" id="sbPropSelectedBar">
+              <div class="sb-prop-selected-top">
+                <span class="sb-prop-selected-name" id="sbPropSelectedName"></span>
+                <div class="sb-prop-selected-acts">
+                  <button type="button" class="sb-prop-mini-btn hidden" id="sbPropPoseBtn" title="调整关节机器人四肢与头部姿势">调姿势</button>
+                  <button type="button" class="sb-prop-mini-btn" id="sbPropSnapBtn" title="吸附到地平线地面">落地</button>
+                  <button type="button" class="sb-prop-mini-btn" id="sbPropMoveBtn" title="移动选中人物 (G)">移动</button>
+                  <button type="button" class="sb-prop-mini-btn" id="sbPropRotBtn" title="旋转朝向 (R)">旋转</button>
+                  <button type="button" class="sb-prop-mini-btn is-danger" id="sbPropDelBtn" title="删除选中人物 (Delete)">删除</button>
+                </div>
+              </div>
+
+              <div class="sb-pose-panel hidden" id="sbPosePanel">
+                <div class="sb-pose-presets" id="sbPosePresets">
+                  ${ROBOT_POSE_PRESETS.map((p) => `<button type="button" class="sb-pose-preset-btn" data-pose-key="${p.key}">${p.label}</button>`).join('')}
+                </div>
+                <div class="sb-pose-joint-row">
+                  <span class="sb-pose-joint-lbl">关节</span>
+                  <select id="sbPoseJointSelect" class="sb-pose-joint-select" title="选择要调整的模型关节（也可直接点击 3D 肢体）">
+                    ${ROBOT_JOINT_DEFS.map((j) => `<option value="${j.key}">${j.label}</option>`).join('')}
+                  </select>
+                  <button type="button" class="sb-pose-preset-btn is-reset" id="sbPoseResetBtn" title="重置所有关节到默认站立姿势">重置</button>
+                </div>
+                <label class="sb-pose-slider-row" id="sbPoseAxisRow1">
+                  <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl1">角度</span>
+                  <input type="range" id="sbPoseAxis1" min="-165" max="165" step="1" value="0" />
+                  <output id="sbPoseAxisOut1">0°</output>
+                </label>
+                <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow2">
+                  <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl2">外展</span>
+                  <input type="range" id="sbPoseAxis2" min="-45" max="145" step="1" value="0" />
+                  <output id="sbPoseAxisOut2">0°</output>
+                </label>
+                <label class="sb-pose-slider-row hidden" id="sbPoseAxisRow3">
+                  <span class="sb-pose-axis-lbl" id="sbPoseAxisLbl3">旋转</span>
+                  <input type="range" id="sbPoseAxis3" min="-90" max="90" step="1" value="0" />
+                  <output id="sbPoseAxisOut3">0°</output>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -789,6 +840,7 @@ export function createStoryboardPanel(options) {
           <div class="tb-seg sb-export-mode" id="sbExportModeGroup" role="group" aria-label="导出样式">
             <button type="button" class="tb-btn on" data-export-mode="sheet">导出分镜图</button>
             <button type="button" class="tb-btn" data-export-mode="storyboard">导出故事版</button>
+            <button type="button" class="tb-btn" data-export-mode="video">导出动画序列</button>
           </div>
           <div class="tb-seg sb-export-scope hidden" id="sbExportScopeGroup" role="group" aria-label="导出范围">
             <button type="button" class="tb-btn on" data-scope="all">全部页</button>
@@ -799,8 +851,15 @@ export function createStoryboardPanel(options) {
           </button>
         </div>
       </div>
-      <div class="shot-grid-stage sb-export-stage">
+      <div class="shot-grid-stage sb-export-stage" id="sbExportStage">
         <img id="sbExportPreviewImg" alt="分镜稿导出预览图" />
+        <video id="sbExportPreviewVideo" class="sb-export-video hidden" controls loop playsinline></video>
+        <div class="sb-export-progress hidden" id="sbExportProgress" role="status" aria-live="polite">
+          <div class="sb-export-progress-title" id="sbExportProgressTitle">正在渲染动画序列...</div>
+          <div class="sb-export-progress-bar"><div class="sb-export-progress-fill" id="sbExportProgressFill"></div></div>
+          <div class="sb-export-progress-meta" id="sbExportProgressMeta">0%</div>
+          <button type="button" class="btn ghost sb-export-cancel-btn" id="sbExportCancelBtn">取消导出</button>
+        </div>
       </div>
       <div class="shot-grid-foot">
         <span class="hint sb-export-hint" id="sbExportHint">传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明与对象标记。</span>
@@ -814,11 +873,62 @@ export function createStoryboardPanel(options) {
 
   container.append(panel, toggleBtn, importInput, exportOverlay);
 
+  const elTabsBar = panel.querySelector('.sb-tabs');
+  const elShotsPane = panel.querySelector('#sbShotsPane');
+  const elPropsPane = panel.querySelector('#sbPropsPane');
+  const elPropTabCount = panel.querySelector('#sbPropTabCount');
+  const elPolyforkTabCount = panel.querySelector('#sbPolyforkCount');
+
+  const polyforkTab = createPolyforkTab({
+    onPreviewDrag: onPolyforkPreviewDrag,
+    onDropAsset: onPolyforkDropAsset,
+    onCancelDrag: onPolyforkCancelDrag,
+    getPlacedAssets: getPolyforkPlacedAssets,
+    onSelectPlaced: onPolyforkSelectPlaced,
+    onAdaptPlaced: onPolyforkAdaptPlaced,
+    onSnapPlaced: onPolyforkSnapPlaced,
+    onRemovePlaced: onPolyforkRemovePlaced,
+    onClearPlaced: onPolyforkClearPlaced,
+    onResetTransform: onPolyforkResetTransform,
+    onChangeTransform: onPolyforkChangeTransform,
+    onTransformStart: onPolyforkTransformStart,
+    onTransformCommit: onPolyforkTransformCommit,
+    onSetTransformMode,
+    getTransformMode: getTransformMode || (() => getContext?.()?.transformMode || 'select'),
+    onToast,
+  });
+  panel.appendChild(polyforkTab.root);
+
+  function syncPolyforkTabCount() {
+    const cnt = Number(getPolyforkPlacedAssets?.()?.length || 0);
+    if (elPolyforkTabCount) {
+      elPolyforkTabCount.textContent = cnt ? `· ${cnt}` : '';
+      elPolyforkTabCount.classList.toggle('hidden', cnt === 0);
+    }
+  }
+
+  function setActiveTab(nextTab) {
+    const tab = nextTab === 'polyfork' ? 'polyfork' : (nextTab === 'props' ? 'props' : 'shots');
+    activeTab = tab;
+    elTabsBar?.querySelectorAll('[data-sb-tab]').forEach((btn) => {
+      const hit = btn.dataset.sbTab === tab;
+      btn.classList.toggle('is-active', hit);
+      btn.setAttribute('aria-selected', hit ? 'true' : 'false');
+    });
+    elShotsPane?.classList.toggle('hidden', tab !== 'shots');
+    elPropsPane?.classList.toggle('hidden', tab !== 'props');
+    polyforkTab.setVisible(tab === 'polyfork');
+    syncPolyforkTabCount();
+  }
+
+  elTabsBar?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sb-tab]');
+    if (!btn) return;
+    setActiveTab(btn.dataset.sbTab);
+  });
+
   const elCountTag = panel.querySelector('#sbCountTag');
   const elPropBox = panel.querySelector('#sbPropBox');
-  const elPropCollapseBtn = panel.querySelector('#sbPropCollapseBtn');
-  const elPropTitle = panel.querySelector('#sbPropTitle');
-  const elPropBody = panel.querySelector('#sbPropBody');
   const elPropCount = panel.querySelector('#sbPropCount');
   const elPropStyle = panel.querySelector('#sbPropStyle');
   const elPropRole = panel.querySelector('#sbPropRole');
@@ -834,6 +944,8 @@ export function createStoryboardPanel(options) {
   const elPropThumb = panel.querySelector('#sbPropThumb');
   const elPropName = panel.querySelector('#sbPropName');
   const elPropHint = panel.querySelector('#sbPropHint');
+  const elPropPlacedTitle = panel.querySelector('#sbPropPlacedTitle');
+  const elPropPlacedList = panel.querySelector('#sbPropPlacedList');
   const elPropSelectedBar = panel.querySelector('#sbPropSelectedBar');
   const elPropSelectedName = panel.querySelector('#sbPropSelectedName');
   const elPropPoseBtn = panel.querySelector('#sbPropPoseBtn');
@@ -876,7 +988,14 @@ export function createStoryboardPanel(options) {
 
   const elExportTitle = exportOverlay.querySelector('#sbExportTitle');
   const elExportMeta = exportOverlay.querySelector('#sbExportMeta');
+  const elExportStage = exportOverlay.querySelector('#sbExportStage');
   const elExportImg = exportOverlay.querySelector('#sbExportPreviewImg');
+  const elExportVideo = exportOverlay.querySelector('#sbExportPreviewVideo');
+  const elExportProgress = exportOverlay.querySelector('#sbExportProgress');
+  const elExportProgressTitle = exportOverlay.querySelector('#sbExportProgressTitle');
+  const elExportProgressFill = exportOverlay.querySelector('#sbExportProgressFill');
+  const elExportProgressMeta = exportOverlay.querySelector('#sbExportProgressMeta');
+  const elExportCancelBtn = exportOverlay.querySelector('#sbExportCancelBtn');
   const elExportModeGroup = exportOverlay.querySelector('#sbExportModeGroup');
   const elExportScopeGroup = exportOverlay.querySelector('#sbExportScopeGroup');
   const elExportPageScopeBtn = exportOverlay.querySelector('#sbExportPageScopeBtn');
@@ -918,6 +1037,7 @@ export function createStoryboardPanel(options) {
         // 忽略存储受限场景
       }
     }
+    onShotsMutated?.(shots);
   }
 
   function loadShotsForKey(key) {
@@ -1012,12 +1132,10 @@ export function createStoryboardPanel(options) {
   }
 
   function setPropCollapsed(next) {
-    propCollapsed = Boolean(next);
-    writePropCollapsedPref(propCollapsed);
-    elPropBox.classList.toggle('is-collapsed', propCollapsed);
-    elPropBody.classList.toggle('hidden', propCollapsed);
-    elPropCollapseBtn.innerHTML = qingIconSvg(propCollapsed ? 'chevron-right-s' : 'chevron-down-s');
-    elPropCollapseBtn.setAttribute('aria-expanded', String(!propCollapsed));
+    propCollapsed = false;
+    writePropCollapsedPref(false);
+    elPropBox?.classList.remove('is-collapsed');
+    if (next) return;
   }
 
   function getJointDefsForStyle(style) {
@@ -1127,6 +1245,10 @@ export function createStoryboardPanel(options) {
     const propCount = Number(ctx.propCount || 0);
     elPropCount.textContent = propCount ? `· 已放 ${propCount}` : '';
     elPropCount.classList.toggle('hidden', propCount === 0);
+    if (elPropTabCount) {
+      elPropTabCount.textContent = propCount ? `· ${propCount}` : '';
+      elPropTabCount.classList.toggle('hidden', propCount === 0);
+    }
     elPropClearBtn.classList.toggle('hidden', propCount === 0);
 
     const hasSelectedProp = Boolean(ctx.selectedPropLabel);
@@ -1149,6 +1271,83 @@ export function createStoryboardPanel(options) {
       elPropPoseBtn.classList.add('hidden');
       elPosePanel.classList.add('hidden');
     }
+    renderPlacedPropList(ctx);
+  }
+
+  function findShotIndexForProp(propItem) {
+    if (!propItem || !shots.length) return -1;
+    const targetName = propItem.name || '';
+    const targetLabel = propItem.userData?.propLabel || propItem.label || '';
+    // 优先匹配将该单人模型作为主体框选的分镜
+    const primaryIdx = shots.findIndex((s) => (
+      (targetName && s.subjectRawName === targetName)
+      || (targetLabel && s.subjectLabel === targetLabel)
+    ));
+    if (primaryIdx >= 0) return primaryIdx;
+    // 次优先匹配场景快照中包含该单人模型的分镜
+    return shots.findIndex((s) => {
+      const arr = s?.sceneState?.placedProps;
+      if (!Array.isArray(arr)) return false;
+      return arr.some((p) => (
+        (targetName && p?.name === targetName)
+        || (targetLabel && p?.label === targetLabel)
+      ));
+    });
+  }
+
+  let lastPlacedPropSig = '';
+  function renderPlacedPropList(ctx = getContext?.()) {
+    if (!elPropPlacedList) return;
+    const items = Array.isArray(ctx?.placedProps) ? ctx.placedProps : [];
+    const selName = ctx?.selectedPropName || '';
+    const sig = items.map((item) => {
+      const sIdx = findShotIndexForProp(item);
+      return `${item.name}|${item.label}|${item.colorHex || ''}|${sIdx}`;
+    }).join(';;') + `@@${selName}@@${shots.length}`;
+    if (sig === lastPlacedPropSig) return;
+    lastPlacedPropSig = sig;
+
+    if (elPropPlacedTitle) {
+      elPropPlacedTitle.textContent = items.length ? `场景中的单人模型 (${items.length})` : '场景中的单人模型';
+    }
+    if (!items.length) {
+      elPropPlacedList.innerHTML = '<div class="sb-prop-placed-empty">当前场景暂无单人模型，可拖动上方卡片放入</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'sb-prop-placed-row' + (selName && selName === item.name ? ' is-active' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(Boolean(selName && selName === item.name)));
+      const shotIdx = findShotIndexForProp(item);
+      row.title = shotIdx >= 0
+        ? `点击在场景中选中并定位「${item.label}」（所在分镜：镜${padIndex(shotIdx)}）`
+        : `点击在场景中选中并定位「${item.label}」`;
+
+      const dot = document.createElement('span');
+      dot.className = 'sb-prop-placed-dot';
+      dot.style.background = item.colorHex || '#ff8326';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'sb-prop-placed-name';
+      nameEl.textContent = item.label || item.name;
+
+      const shotTag = document.createElement('span');
+      shotTag.className = 'sb-prop-placed-shot' + (shotIdx < 0 ? ' is-none' : '');
+      shotTag.textContent = shotIdx >= 0 ? `镜${padIndex(shotIdx)}` : '未入镜';
+
+      row.append(dot, nameEl, shotTag);
+      row.addEventListener('click', () => {
+        stopPlayback();
+        onSelectPlacedProp?.(item.name);
+        onToast?.(`已在场景中选中并定位「${item.label}」`);
+      });
+      frag.appendChild(row);
+    });
+    elPropPlacedList.innerHTML = '';
+    elPropPlacedList.appendChild(frag);
   }
 
   /* ---------- 5. 捕获当前分镜 ---------- */
@@ -1244,6 +1443,7 @@ export function createStoryboardPanel(options) {
       syncActiveCardUI();
     }
     onApplyShot?.(shot, { syncLayers, fromPlayback, onArrival });
+    if (!fromPlayback) onShotSelected?.(shot.id, shot);
     refreshContextStrip();
   }
 
@@ -1495,6 +1695,10 @@ export function createStoryboardPanel(options) {
   }
 
   function togglePlayback() {
+    if (typeof onRequestPreviewToggle === 'function') {
+      onRequestPreviewToggle();
+      return;
+    }
     if (isPlaying) {
       stopPlayback();
       onToast?.('已停止分镜预演');
@@ -1598,7 +1802,7 @@ export function createStoryboardPanel(options) {
     elCountTag.textContent = shots.length
       ? `${shots.length} 镜 · 第 ${currentPage + 1}/${totalPages} 页`
       : '0 镜';
-    elExportBtn.disabled = !shots.length;
+    elExportBtn.disabled = exportMode !== 'video' && !shots.length;
     elExportJsonBtn.disabled = countAllSavedShots() === 0;
     elClearBtn.disabled = !shots.length;
     syncPlayButton();
@@ -1704,6 +1908,8 @@ export function createStoryboardPanel(options) {
       sizeSel.addEventListener('change', () => {
         stopPlayback();
         shot.shotSize = sizeSel.value;
+        const cSize = row.querySelector('.sb-cover-size');
+        if (cSize) cSize.textContent = shot.shotSize || '全景';
         activeShotId = shot.id;
         syncActiveCardUI();
         saveShots();
@@ -1761,6 +1967,8 @@ export function createStoryboardPanel(options) {
               promptEl.textContent = nextPrompt;
               promptEl.parentElement.title = `${nextPrompt}\n点击复制运镜提示词`;
             }
+            const cMove = row.querySelector('.sb-cover-move');
+            if (cMove) cMove.textContent = shot.cameraMove;
             activeShotId = shot.id;
             syncActiveCardUI();
             saveShots();
@@ -1921,7 +2129,67 @@ export function createStoryboardPanel(options) {
       });
 
       right.append(titleRow, notesInput, movePromptBox, bottomRow);
-      row.append(left, right);
+
+      /* ---- 覆盖层：鼠标离开时最大化展示定位机位缩略图、景别与运镜；鼠标靠近时平滑让位给下方表单 ---- */
+      const cover = document.createElement('div');
+      cover.className = 'sb-cover-view';
+
+      const coverThumbBtn = document.createElement('button');
+      coverThumbBtn.type = 'button';
+      coverThumbBtn.className = 'sb-cover-thumb';
+      coverThumbBtn.title = '点击定位到该分镜机位（悬停可编辑表单）';
+
+      if (shot.thumbnail) {
+        const cImg = document.createElement('img');
+        cImg.src = shot.thumbnail;
+        cImg.alt = `镜${padIndex(idx)} ${shot.shotSize || '全景'}`;
+        coverThumbBtn.appendChild(cImg);
+      } else {
+        const cFallback = document.createElement('div');
+        cFallback.className = 'sb-thumb-fallback sb-cover-fallback';
+        cFallback.textContent = `镜 ${padIndex(idx)}`;
+        coverThumbBtn.appendChild(cFallback);
+      }
+
+      const coverNum = document.createElement('span');
+      coverNum.className = 'sb-shot-num sb-cover-num';
+      coverNum.textContent = padIndex(idx);
+
+      const coverLocate = document.createElement('span');
+      coverLocate.className = 'sb-cover-locate';
+      coverLocate.textContent = '定位机位';
+
+      coverThumbBtn.append(coverNum, coverLocate);
+      coverThumbBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (suppressNextCardClick) return;
+        activateShot(shot.id);
+      });
+
+      const coverMeta = document.createElement('div');
+      coverMeta.className = 'sb-cover-meta';
+
+      const coverSize = document.createElement('span');
+      coverSize.className = 'sb-cover-size';
+      coverSize.textContent = shot.shotSize || '全景';
+
+      const coverSep = document.createElement('span');
+      coverSep.className = 'sb-cover-sep';
+      coverSep.setAttribute('aria-hidden', 'true');
+      coverSep.textContent = '·';
+
+      const coverMove = document.createElement('span');
+      coverMove.className = 'sb-cover-move';
+      coverMove.textContent = normMove;
+
+      const coverFocal = document.createElement('span');
+      coverFocal.className = 'sb-cover-focal';
+      coverFocal.textContent = `${focalVal}mm`;
+
+      coverMeta.append(coverSize, coverSep, coverMove, coverFocal);
+      cover.append(coverThumbBtn, coverMeta);
+
+      row.append(left, right, cover);
       elList.appendChild(row);
     });
   }
@@ -2000,16 +2268,72 @@ export function createStoryboardPanel(options) {
         promptEl.parentElement.title = `${np}\n点击复制运镜提示词`;
       }
     }
+    const durSel = row.querySelector('.sb-dur-select');
+    if (durSel && shot.duration) {
+      const val = String(shot.duration);
+      const hasOpt = Array.from(durSel.options).some((o) => o.value === val);
+      if (!hasOpt) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = val;
+        durSel.appendChild(opt);
+      }
+      durSel.value = val;
+    }
+    const cSize = row.querySelector('.sb-cover-size');
+    if (cSize && shot.shotSize) cSize.textContent = shot.shotSize;
+    const cMove = row.querySelector('.sb-cover-move');
+    if (cMove && shot.cameraMove) cMove.textContent = normalizeCameraMove(shot.cameraMove);
+    const cFocal = row.querySelector('.sb-cover-focal');
+    if (cFocal) cFocal.textContent = `${Math.round(shot.camera?.focal || 24)}mm`;
+    if (shot.thumbnail) {
+      const cThumbBtn = row.querySelector('.sb-cover-thumb');
+      if (cThumbBtn) {
+        let cImg = cThumbBtn.querySelector('img');
+        if (!cImg) {
+          cImg = document.createElement('img');
+          cImg.alt = `镜${padIndex(idx)} ${shot.shotSize || '全景'}`;
+          const cFallback = cThumbBtn.querySelector('.sb-cover-fallback, .sb-thumb-fallback');
+          if (cFallback) cFallback.remove();
+          cThumbBtn.prepend(cImg);
+        } else {
+          cImg.alt = `镜${padIndex(idx)} ${shot.shotSize || '全景'}`;
+        }
+        cImg.src = shot.thumbnail;
+      }
+    }
+  }
+
+  function revokeExportVideoUrl() {
+    if (exportVideoUrl) {
+      URL.revokeObjectURL(exportVideoUrl);
+      exportVideoUrl = '';
+    }
+    if (elExportVideo) {
+      elExportVideo.pause();
+      elExportVideo.removeAttribute('src');
+      elExportVideo.load();
+    }
+  }
+
+  function normalizeExportMode(mode) {
+    if (mode === 'storyboard') return 'storyboard';
+    if (mode === 'video') return 'video';
+    return 'sheet';
   }
 
   function syncExportModeUI() {
     const isBoard = exportMode === 'storyboard';
+    const isVideo = exportMode === 'video';
     if (elExportModeSel) elExportModeSel.value = exportMode;
-    if (elExportBtnLabel) elExportBtnLabel.textContent = '预览导出';
+    if (elExportBtnLabel) elExportBtnLabel.textContent = isVideo ? '导出视频' : '预览导出';
     if (elExportBtn) {
-      elExportBtn.title = isBoard
-        ? '生成 2×2 视觉故事版长图预览与下载'
-        : '生成传统双栏分镜稿长图预览与下载';
+      elExportBtn.disabled = !isVideo && !shots.length;
+      elExportBtn.title = isVideo
+        ? '逐帧渲染当前动画时间轴并导出 MP4 视频'
+        : isBoard
+          ? '生成 2×2 视觉故事版长图预览与下载'
+          : '生成传统双栏分镜稿长图预览与下载';
     }
     if (elExportModeGroup) {
       elExportModeGroup.querySelectorAll('[data-export-mode]').forEach((btn) => {
@@ -2017,19 +2341,50 @@ export function createStoryboardPanel(options) {
       });
     }
     if (elExportTitle) {
-      elExportTitle.textContent = isBoard ? '故事版导出预览' : '分镜稿导出预览';
+      elExportTitle.textContent = isVideo
+        ? '动画序列 MP4 导出'
+        : isBoard
+          ? '故事版导出预览'
+          : '分镜稿导出预览';
     }
     if (elExportHint) {
-      elExportHint.textContent = isBoard
-        ? '故事版画面排版（每页 4 格 2×2）：突出大画幅分镜图帧，附镜号、时长、景别、运镜、标题、画面说明与中文运镜提示词。'
-        : '传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明、对象标记与中文运镜提示词。';
+      elExportHint.textContent = isVideo
+        ? '按当前动画时间轴（24fps）逐帧渲染并封装为 MP4 视频，完整保留骨骼、目标关键帧与运镜联动效果。'
+        : isBoard
+          ? '故事版画面排版（每页 4 格 2×2）：突出大画幅分镜图帧，附镜号、时长、景别、运镜、标题、画面说明与中文运镜提示词。'
+          : '传统双栏分镜稿排版（每页 4 镜）：左栏含镜号、画面帧、景别、运镜与焦段；右栏含标题、内容说明、对象标记与中文运镜提示词。';
     }
     if (elExportImg) {
       elExportImg.alt = isBoard ? '故事版导出预览图' : '分镜稿导出预览图';
+      elExportImg.classList.toggle('hidden', isVideo);
+    }
+    if (elExportVideo) {
+      elExportVideo.classList.toggle('hidden', !isVideo || !exportVideoUrl);
+    }
+    if (elExportStage) {
+      elExportStage.classList.toggle('is-video', isVideo);
+    }
+    if (elExportScopeGroup && isVideo) {
+      elExportScopeGroup.classList.add('hidden');
+    }
+    if (elDownloadExportBtn) {
+      if (isVideo) {
+        elDownloadExportBtn.textContent = `下载 ${exportVideoExt.toUpperCase()}`;
+        elDownloadExportBtn.disabled = !exportVideoBlob || Boolean(exportAbortCtrl);
+      } else {
+        elDownloadExportBtn.textContent = '下载 PNG';
+        elDownloadExportBtn.disabled = false;
+      }
     }
   }
 
   function closeExportOverlay() {
+    if (exportAbortCtrl) {
+      exportAbortCtrl.abort();
+      exportAbortCtrl = null;
+    }
+    elExportProgress?.classList.add('hidden');
+    elExportVideo?.pause();
     exportOverlay.classList.add('hidden');
   }
 
@@ -2573,15 +2928,117 @@ export function createStoryboardPanel(options) {
     }, 'image/png');
   }
 
+  async function runAnimationVideoExport() {
+    if (typeof onExportAnimationMp4 !== 'function') {
+      onToast?.('当前环境未接入动画视频导出接口');
+      return;
+    }
+    if (exportAbortCtrl) {
+      exportAbortCtrl.abort();
+      exportAbortCtrl = null;
+    }
+    const ctrl = new AbortController();
+    exportAbortCtrl = ctrl;
+    exportVideoBlob = null;
+    exportVideoExt = 'mp4';
+    revokeExportVideoUrl();
+    syncExportModeUI();
+
+    elExportMeta.textContent = '正在准备渲染...';
+    elExportImg?.classList.add('hidden');
+    elExportVideo?.classList.add('hidden');
+    elExportProgress?.classList.remove('hidden');
+    if (elExportProgressTitle) elExportProgressTitle.textContent = '正在逐帧渲染动画序列...';
+    if (elExportProgressFill) elExportProgressFill.style.width = '0%';
+    if (elExportProgressMeta) elExportProgressMeta.textContent = '0%';
+    if (elDownloadExportBtn) elDownloadExportBtn.disabled = true;
+    exportOverlay.classList.remove('hidden');
+
+    try {
+      const result = await onExportAnimationMp4({
+        signal: ctrl.signal,
+        onProgress: ({ current, total, phase, ratio }) => {
+          if (ctrl.signal.aborted) return;
+          const pct = Math.max(0, Math.min(100, Math.round((ratio ?? (total > 0 ? current / total : 0)) * 100)));
+          if (elExportProgressFill) elExportProgressFill.style.width = `${pct}%`;
+          if (elExportProgressTitle) {
+            elExportProgressTitle.textContent = phase === 'mux' ? '正在封装视频文件...' : '正在逐帧渲染动画序列...';
+          }
+          if (elExportProgressMeta) {
+            elExportProgressMeta.textContent = total > 0 ? `${pct}% · 第 ${current}/${total} 帧` : `${pct}%`;
+          }
+        },
+      });
+      if (ctrl.signal.aborted || !result?.blob) return;
+      exportVideoBlob = result.blob;
+      exportVideoExt = result.ext === 'webm' ? 'webm' : 'mp4';
+      exportVideoUrl = URL.createObjectURL(result.blob);
+      if (elExportVideo) {
+        elExportVideo.src = exportVideoUrl;
+        elExportVideo.classList.remove('hidden');
+      }
+      const mb = (result.blob.size / (1024 * 1024)).toFixed(2);
+      const secText = Number.isFinite(result.duration) ? `${result.duration.toFixed(1)}s` : '';
+      elExportMeta.textContent = `${result.width} × ${result.height} · ${result.fps || 24}fps · ${secText} · ${mb} MB · ${exportVideoExt.toUpperCase()}`;
+      elExportProgress?.classList.add('hidden');
+      if (elDownloadExportBtn) {
+        elDownloadExportBtn.textContent = `下载 ${exportVideoExt.toUpperCase()}`;
+        elDownloadExportBtn.disabled = false;
+      }
+      onToast?.(`动画序列 ${exportVideoExt.toUpperCase()} 已生成，可预览并下载`);
+    } catch (err) {
+      if (ctrl.signal.aborted || err?.name === 'AbortError') {
+        elExportProgress?.classList.add('hidden');
+        elExportMeta.textContent = '已取消导出';
+        onToast?.('已取消动画序列导出');
+      } else {
+        console.error('[storyboard] export video failed:', err);
+        elExportProgress?.classList.add('hidden');
+        elExportMeta.textContent = '导出失败';
+        onToast?.(err?.message || '导出动画序列失败，请稍后重试');
+      }
+    } finally {
+      if (exportAbortCtrl === ctrl) exportAbortCtrl = null;
+      if (elDownloadExportBtn && exportMode === 'video') {
+        elDownloadExportBtn.disabled = !exportVideoBlob;
+      }
+    }
+  }
+
   function openStoryboardSheetPreview(modeOverride = null) {
-    if (modeOverride === 'sheet' || modeOverride === 'storyboard') {
+    if (modeOverride === 'sheet' || modeOverride === 'storyboard' || modeOverride === 'video') {
       exportMode = modeOverride;
     }
+    if (exportMode === 'video') {
+      syncExportModeUI();
+      return runAnimationVideoExport();
+    }
+    if (exportAbortCtrl) {
+      exportAbortCtrl.abort();
+      exportAbortCtrl = null;
+    }
+    elExportProgress?.classList.add('hidden');
+    elExportVideo?.pause();
+    elExportVideo?.classList.add('hidden');
+    elExportImg?.classList.remove('hidden');
     exportScope = 'all';
+    syncExportModeUI();
     return renderStoryboardSheetPreview();
   }
 
   function downloadExportPng() {
+    if (exportMode === 'video') {
+      if (!exportVideoBlob) return;
+      const a = document.createElement('a');
+      const tmpUrl = URL.createObjectURL(exportVideoBlob);
+      a.href = tmpUrl;
+      const base = (modelKey.replace(/\.(glb|gltf)$/i, '') || 'animation').replace(/[\\/:*?"<>|]/g, '_');
+      a.download = `${base}-animation-${Date.now()}.${exportVideoExt}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(tmpUrl), 1500);
+      onToast?.(`已下载动画序列 ${exportVideoExt.toUpperCase()}`);
+      return;
+    }
     if (!exportBlob) return;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(exportBlob);
@@ -2683,11 +3140,8 @@ export function createStoryboardPanel(options) {
   }
 
   setCollapsed(collapsed);
-  setPropCollapsed(propCollapsed);
 
   /* ---------- 11. 事件绑定 ---------- */
-  elPropCollapseBtn.addEventListener('click', () => setPropCollapsed(!propCollapsed));
-  elPropTitle.addEventListener('click', () => setPropCollapsed(!propCollapsed));
 
   elPropStyle.addEventListener('change', () => {
     propStyle = elPropStyle.value || PROP_STYLE_OPTIONS[0].key;
@@ -2875,7 +3329,7 @@ export function createStoryboardPanel(options) {
   bindPageDropTarget(elPrevPageBtn, () => currentPage - 1);
   bindPageDropTarget(elNextPageBtn, () => currentPage + 1);
   elExportModeSel?.addEventListener('change', () => {
-    exportMode = elExportModeSel.value === 'storyboard' ? 'storyboard' : 'sheet';
+    exportMode = normalizeExportMode(elExportModeSel.value);
     syncExportModeUI();
   });
   elExportBtn.addEventListener('click', () => openStoryboardSheetPreview());
@@ -2900,11 +3354,30 @@ export function createStoryboardPanel(options) {
   elExportModeGroup?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-export-mode]');
     if (!btn) return;
-    const nextMode = btn.dataset.exportMode === 'storyboard' ? 'storyboard' : 'sheet';
+    const nextMode = normalizeExportMode(btn.dataset.exportMode);
     if (nextMode === exportMode) return;
+    if (nextMode !== 'video' && !shots.length) {
+      onToast?.('请先记下至少一个分镜');
+      return;
+    }
     exportMode = nextMode;
-    syncExportModeUI();
-    renderStoryboardSheetPreview();
+    if (nextMode === 'video') {
+      openStoryboardSheetPreview('video');
+    } else {
+      if (exportAbortCtrl) {
+        exportAbortCtrl.abort();
+        exportAbortCtrl = null;
+      }
+      elExportProgress?.classList.add('hidden');
+      elExportVideo?.pause();
+      syncExportModeUI();
+      renderStoryboardSheetPreview();
+    }
+  });
+  elExportCancelBtn?.addEventListener('click', () => {
+    if (exportAbortCtrl) {
+      exportAbortCtrl.abort();
+    }
   });
 
   elExportScopeGroup.addEventListener('click', (e) => {
@@ -2949,6 +3422,7 @@ export function createStoryboardPanel(options) {
       if (!validJoint) return;
       activeJointKey = jointKey;
       poseEditorOpen = true;
+      setActiveTab('props');
       refreshContextStrip();
       onPoseEditorStateChange?.(poseEditorOpen, activeJointKey);
     },
@@ -3016,6 +3490,18 @@ export function createStoryboardPanel(options) {
             }
             img.src = thumbnail;
           }
+          const cThumbBtn = row.querySelector('.sb-cover-thumb');
+          if (cThumbBtn) {
+            let cImg = cThumbBtn.querySelector('img');
+            if (!cImg) {
+              cImg = document.createElement('img');
+              cImg.alt = `镜${padIndex(idx)} ${shot.shotSize || '全景'}`;
+              const cFallback = cThumbBtn.querySelector('.sb-cover-fallback, .sb-thumb-fallback');
+              if (cFallback) cFallback.remove();
+              cThumbBtn.prepend(cImg);
+            }
+            cImg.src = thumbnail;
+          }
         }
       }
       return shot;
@@ -3037,13 +3523,133 @@ export function createStoryboardPanel(options) {
     openStoryboardSheetPreview,
     getExportMode: () => exportMode,
     setExportMode: (mode) => {
-      exportMode = mode === 'storyboard' ? 'storyboard' : 'sheet';
+      exportMode = normalizeExportMode(mode);
       syncExportModeUI();
+    },
+    getActiveTab: () => activeTab,
+    setActiveTab,
+    refreshPolyforkPlacedList() {
+      polyforkTab.refreshPlacedList();
+      syncPolyforkTabCount();
+    },
+    syncPolyforkTransformUI() {
+      polyforkTab.syncTransformUI();
+    },
+    syncExternalPlaybackState(playing) {
+      isPlaying = Boolean(playing);
+      if (!isPlaying) {
+        clearTimeout(playTimer);
+        playTimer = 0;
+      }
+      syncPlayButton();
+    },
+    highlightShotFromTimeline(shotId) {
+      const idx = shots.findIndex((s) => s.id === shotId);
+      if (idx < 0) return;
+      activeShotId = shotId;
+      const targetPage = Math.floor(idx / PAGE_SIZE);
+      if (targetPage !== currentPage) {
+        currentPage = targetPage;
+        renderList();
+      } else {
+        syncActiveCardUI();
+      }
+      const card = elList.querySelector(`[data-shot-id="${shotId}"]`);
+      card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      refreshContextStrip();
+    },
+    reorderShotById(shotId, rawToIdx) {
+      const fromIdx = shots.findIndex((s) => s.id === shotId);
+      if (fromIdx < 0) return false;
+      reorderShot(fromIdx, rawToIdx);
+      return true;
+    },
+    setShotSize(shotId, shotSize, { applyCamera = false } = {}) {
+      const idx = shots.findIndex((s) => s.id === shotId);
+      if (idx < 0) return null;
+      const shot = shots[idx];
+      const nextSize = String(shotSize || '').trim() || '全景';
+      shot.shotSize = nextSize;
+      activeShotId = shot.id;
+      const targetPage = Math.floor(idx / PAGE_SIZE);
+      if (targetPage !== currentPage) {
+        currentPage = targetPage;
+        renderList();
+      } else {
+        updateShotRowUI(shot.id);
+        syncActiveCardUI();
+      }
+      saveShots();
+      if (applyCamera && onChangeShotSize) {
+        onChangeShotSize(shot, {
+          onUpdated: (patch = {}) => {
+            if (patch.camera) shot.camera = patch.camera;
+            if (patch.thumbnail) shot.thumbnail = patch.thumbnail;
+            if (typeof patch.subjectLabel === 'string' && !shot.subjectLabel) {
+              shot.subjectLabel = patch.subjectLabel;
+            }
+            if (typeof patch.subjectKind === 'string' && !shot.subjectKind) {
+              shot.subjectKind = patch.subjectKind;
+            }
+            saveShots();
+            updateShotRowUI(shot.id);
+            refreshContextStrip();
+          },
+        });
+      }
+      refreshContextStrip();
+      onToast?.(`已将镜${padIndex(idx)}景别同步为「${nextSize}」`);
+      return shot;
+    },
+    setShotCameraMove(shotId, moveName, { preview = false } = {}) {
+      const idx = shots.findIndex((s) => s.id === shotId);
+      if (idx < 0) return null;
+      const shot = shots[idx];
+      const norm = normalizeCameraMove(moveName);
+      shot.cameraMove = norm;
+      activeShotId = shot.id;
+      const targetPage = Math.floor(idx / PAGE_SIZE);
+      if (targetPage !== currentPage) {
+        currentPage = targetPage;
+        renderList();
+      } else {
+        updateShotRowUI(shot.id);
+        syncActiveCardUI();
+      }
+      saveShots();
+      if (preview) {
+        onChangeShotMove?.(shot);
+      }
+      refreshContextStrip();
+      onToast?.(`已将镜${padIndex(idx)}运镜同步为「${norm}」`);
+      return shot;
+    },
+    setShotDuration(shotId, secVal) {
+      const idx = shots.findIndex((s) => s.id === shotId);
+      if (idx < 0) return null;
+      const shot = shots[idx];
+      const clamped = Math.max(0.5, Math.min(30, Math.round(Number(secVal) * 10) / 10));
+      const label = `${clamped.toFixed(1)}s`;
+      shot.duration = label;
+      activeShotId = shot.id;
+      const targetPage = Math.floor(idx / PAGE_SIZE);
+      if (targetPage === currentPage) {
+        updateShotRowUI(shot.id);
+        syncActiveCardUI();
+      }
+      saveShots();
+      return shot;
     },
     dispose() {
       activeDragCleanup?.();
+      if (exportAbortCtrl) {
+        exportAbortCtrl.abort();
+        exportAbortCtrl = null;
+      }
       stopPlayback();
       revokeExportUrl();
+      revokeExportVideoUrl();
+      polyforkTab.dispose();
       panel.remove();
       toggleBtn.remove();
       importInput.remove();

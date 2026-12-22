@@ -20,6 +20,21 @@ import { kelvinToColor, sunDirection } from './lightUtils.js';
 import { mountQingIcons, qingIconSvg, setQingIcon } from './qingicon.js';
 import { createCameraPreviewGrid } from './camPreviewGrid.js';
 import { createStoryboardPanel, PROP_COLOR_PALETTE, ROBOT_POSE_PRESETS, ROBOT_JOINT_DEFS } from './storyboardPanel.js';
+import { createPolyforkSceneManager } from './polyforkScene.js';
+import { createHistoryManager } from './historyManager.js';
+import { createAnimationTimeline } from './animationTimeline.js';
+import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
+import {
+  loadAgentPrefs,
+  saveAgentPrefs,
+  normalizeAgentPrefs,
+  applyAgentPreset,
+  buildCompanionGroupSizes,
+  getEffectiveGroupMode,
+  formatAgentPlanSummary,
+  planAgentRoster,
+  roleLabelZh,
+} from './agentRandom.js';
 import { createArticulatedDollMesh, DOLL_POSE_PRESETS, DOLL_JOINT_DEFS } from './articulatedDoll.js';
 import { createJointRotationGizmo } from './jointGizmo.js';
 import { createSelectionOutline } from './selectionOutline.js';
@@ -97,6 +112,8 @@ const state = {
   showSkeleton: false,
   showWireframe: false,
   matViewMode: 'original',
+  matScopeScene: true,
+  matScopeCharacter: false,
   autoOrbit: false,
   cleanPreview: false,
   agentStyle: 'default',
@@ -115,6 +132,8 @@ const state = {
 
 let camPreviewGrid = null;
 let storyboardPanel = null;
+let animationTimeline = null;
+let modelAnimations = [];
 let jointGizmo = null;
 
 const LIGHT_PRESETS = {
@@ -1176,12 +1195,175 @@ const agentSystem = {
   root: new THREE.Group(),
   items: [],
   grid: null,
+  gridModelRoot: null,
+  gridDirty: true,
   baseSpeed: 0.75,
   t: 0,
 };
 let lastAgentCount = 6;   // 取消勾选后再打开时恢复上次人数
+let agentSliderDebounceTimer = null;
 scene.add(agentSystem.root);
 const AGENT_COLORS = [0x4a6fa5, 0xa5544a, 0x4a8a6f, 0x8a6f4a, 0x6f4a8a, 0x4a8a8a];
+let agentPrefs = loadAgentPrefs();
+state.agentStyle = agentPrefs.style;
+
+function getCurrentAgentTargetCount() {
+  const toggle = $('chkAgents');
+  if (toggle && !toggle.checked) return 0;
+  return $('agentN') ? Math.max(0, Math.min(24, +$('agentN').value || 0)) : lastAgentCount;
+}
+
+function syncAgentPrefsUI(countOverride = null) {
+  const n = countOverride !== null ? Math.max(0, countOverride | 0) : getCurrentAgentTargetCount();
+  const active = n > 0;
+  if ($('agentStyle')) $('agentStyle').value = agentPrefs.style;
+  if ($('agentRandomPreset')) {
+    $('agentRandomPreset').value = agentPrefs.preset;
+    $('agentRandomPreset').disabled = !active;
+  }
+  const groupSel = $('agentGroupMode');
+  if (groupSel) {
+    groupSel.value = agentPrefs.groupMode;
+    groupSel.disabled = !active;
+    const labelMap = {
+      none: '各自独行',
+      pair: n >= 2 ? '两人结伴' : '两人结伴（需≥2人）',
+      trio: n >= 3 ? '三人同行' : '三人同行（需≥3人）',
+      quad: n >= 4 ? '四人小队' : '四人小队（需≥4人）',
+      random: n >= 2 ? `随机结伴（1–${Math.min(4, n)}人）` : '随机结伴（需≥2人）',
+    };
+    Array.from(groupSel.options).forEach((opt) => {
+      const k = opt.value;
+      if (labelMap[k]) opt.textContent = labelMap[k];
+      if (k === 'pair' || k === 'random') opt.disabled = n < 2;
+      else if (k === 'trio') opt.disabled = n < 3;
+      else if (k === 'quad') opt.disabled = n < 4;
+      else opt.disabled = false;
+    });
+  }
+  const randGrid = $('agentRandGrid');
+  if (randGrid) randGrid.classList.toggle('is-disabled', !active);
+  [
+    ['chkAgentRandHeight', 'randHeight'],
+    ['chkAgentRandBuild', 'randBuild'],
+    ['chkAgentRandGender', 'randGender'],
+    ['chkAgentRandAge', 'randAge'],
+  ].forEach(([id, key]) => {
+    const el = $(id);
+    if (!el) return;
+    el.checked = Boolean(agentPrefs[key]);
+    el.disabled = !active;
+  });
+  const summaryEl = $('agentPlanSummary');
+  if (summaryEl) {
+    summaryEl.textContent = formatAgentPlanSummary(n, agentPrefs);
+  }
+}
+
+function regroupExistingAgents() {
+  const items = agentSystem.items;
+  const grid = agentSystem.grid;
+  if (!items.length || !grid) return false;
+  const effMode = getEffectiveGroupMode(agentPrefs.groupMode, items.length);
+  const sizes = buildCompanionGroupSizes(items.length, effMode);
+  const leaders = [];
+  let cursor = 0;
+
+  sizes.forEach((groupSize, groupIdx) => {
+    const isGrouped = groupSize > 1;
+    const gid = isGrouped ? groupIdx : -1;
+    let groupSpeed = Infinity;
+    const groupWalk = Math.random() < 0.62;
+    for (let m = 0; m < groupSize; m++) {
+      const g = items[cursor + m];
+      if (!g?.userData?.ai) continue;
+      if (g.userData.ai.speed < groupSpeed) groupSpeed = g.userData.ai.speed;
+    }
+    if (!Number.isFinite(groupSpeed)) groupSpeed = agentSystem.baseSpeed;
+
+    let leaderObj = null;
+    for (let m = 0; m < groupSize; m++) {
+      const g = items[cursor + m];
+      if (!g?.userData?.ai) continue;
+      const ai = g.userData.ai;
+      ai.groupId = gid;
+      ai.isLeader = m === 0;
+      ai.speed = groupSpeed;
+      ai.mode = groupWalk ? 'walk' : 'idle';
+      ai.timer = groupWalk ? 0 : THREE.MathUtils.randFloat(2, 9);
+      ai.path = [];
+      ai.idx = 0;
+      ai.target = null;
+
+      if (m === 0) {
+        leaderObj = g;
+        leaders.push(g);
+      } else if (leaderObj) {
+        const fp = getCharacterFootprint(g);
+        const angle = ((m - 0.5) * 1.45) + (groupIdx * 0.7);
+        const offsetDist = Math.max(0.55, fp.radius * 2.5) + Math.floor(m / 2) * 0.35;
+        const sx = leaderObj.position.x + Math.cos(angle) * offsetDist;
+        const sz = leaderObj.position.z + Math.sin(angle) * offsetDist;
+        const near = nearestNode(grid, sx, sz, fp.radius, fp.totalH);
+        if (near) {
+          g.position.x = near.x;
+          g.position.z = near.z;
+          ai.baseY = near.groundY ?? grid.floorY;
+          g.position.y = ai.baseY;
+          resolveCharacterPlacement(g.position, fp.radius, fp.totalH, {
+            sceneCollider,
+            otherCharacters: [...items, ...propSystem.items],
+            excludeObj: g,
+            pad: 0.06,
+            iterations: 3,
+          });
+        }
+      }
+      const traitTag = `${roleLabelZh(ai.role)}${gid >= 0 ? ` · 结伴${gid + 1}` : ''}`;
+      g.userData.agentLabel = `走动人物 ${cursor + m + 1}（${traitTag}）`;
+    }
+    cursor += groupSize;
+  });
+
+  for (const leader of leaders) {
+    if (leader.userData.ai?.mode === 'walk') {
+      assignWalk(leader);
+    }
+  }
+  camPreviewGrid?.markDirty();
+  return true;
+}
+
+function commitAgentPrefs(nextRaw, { rebuild = true } = {}) {
+  const prev = agentPrefs;
+  agentPrefs = normalizeAgentPrefs(nextRaw);
+  state.agentStyle = agentPrefs.style;
+  saveAgentPrefs(agentPrefs);
+  const count = getCurrentAgentTargetCount();
+  syncAgentPrefsUI(count);
+
+  if (!rebuild || count <= 0) return;
+  const onlyGroupChanged = (
+    prev.style === agentPrefs.style
+    && prev.randHeight === agentPrefs.randHeight
+    && prev.randBuild === agentPrefs.randBuild
+    && prev.randGender === agentPrefs.randGender
+    && prev.randAge === agentPrefs.randAge
+    && prev.groupMode !== agentPrefs.groupMode
+  );
+  if (
+    onlyGroupChanged
+    && agentSystem.items.length === count
+    && agentSystem.grid
+    && !agentSystem.gridDirty
+    && agentSystem.gridModelRoot === modelRoot
+  ) {
+    regroupExistingAgents();
+    return;
+  }
+  buildAgents(count);
+  camPreviewGrid?.markDirty();
+}
 
 const PROP_STYLE_LABELS = {
   mannequin: '简约雕塑人偶',
@@ -1220,6 +1402,126 @@ const propSystem = {
 };
 propSystem.root.name = 'custom_props_root';
 scene.add(propSystem.root);
+let historyManager = null;
+let pendingGizmoBeforeSnap = null;
+let pendingPfSliderBeforeSnap = null;
+let pendingPfSliderLabel = '';
+
+function captureSceneHistorySnapshot() {
+  const pfSel = polyforkManager?.findPolyforkRoot?.(selectedObject);
+  let selectedHint = null;
+  if (pfSel) {
+    selectedHint = { kind: 'polyfork', key: `${pfSel.userData.polyforkAssetId}:${pfSel.userData.polyforkSeq}` };
+  } else if (selectedObject?.userData?.isStandaloneProp) {
+    selectedHint = { kind: 'prop', key: selectedObject.name };
+  }
+  return {
+    modelTransform: modelRoot ? {
+      position: modelRoot.position.toArray(),
+      quaternion: modelRoot.quaternion.toArray(),
+      scale: modelRoot.scale.toArray(),
+    } : null,
+    props: serializePlacedProps(),
+    polyfork: polyforkManager.serialize(),
+    selectedHint,
+  };
+}
+
+function applySceneHistorySnapshot(snap) {
+  if (!snap) return;
+  if (modelRoot && snap.modelTransform) {
+    if (Array.isArray(snap.modelTransform.position)) modelRoot.position.fromArray(snap.modelTransform.position);
+    if (Array.isArray(snap.modelTransform.quaternion)) modelRoot.quaternion.fromArray(snap.modelTransform.quaternion);
+    if (Array.isArray(snap.modelTransform.scale)) modelRoot.scale.fromArray(snap.modelTransform.scale);
+    modelRoot.updateMatrixWorld(true);
+    modelBounds.setFromObject(modelRoot);
+    rebuildSceneCollider();
+    refreshAgentWalkGrid();
+  }
+  restorePlacedProps(snap.props || [], { silent: true, skipSave: false });
+  polyforkManager.restore(snap.polyfork || [], { silent: true, skipSave: false });
+
+  let restoredTarget = null;
+  if (snap.selectedHint?.kind === 'polyfork') {
+    restoredTarget = polyforkManager.items.find(
+      (g) => `${g.userData.polyforkAssetId}:${g.userData.polyforkSeq}` === snap.selectedHint.key
+    ) || null;
+  } else if (snap.selectedHint?.kind === 'prop') {
+    restoredTarget = propSystem.items.find((p) => p.name === snap.selectedHint.key) || null;
+  }
+  selectTarget(restoredTarget);
+  updateBoxHelper();
+  camPreviewGrid?.markDirty();
+  storyboardPanel?.refreshPolyforkPlacedList?.();
+  storyboardPanel?.refreshContextStrip?.();
+}
+
+function syncUndoRedoUI(histState = historyManager?.getState?.()) {
+  const s = histState || { canUndo: false, canRedo: false, undoLabel: '', redoLabel: '' };
+  const btnUndo = $('btnUndo');
+  const btnRedo = $('btnRedo');
+  if (btnUndo) {
+    btnUndo.disabled = !s.canUndo;
+    btnUndo.title = s.canUndo ? `撤销：${s.undoLabel} (Ctrl+Z)` : '撤销 (Ctrl+Z)';
+  }
+  if (btnRedo) {
+    btnRedo.disabled = !s.canRedo;
+    btnRedo.title = s.canRedo ? `重做：${s.redoLabel} (Ctrl+Y / Ctrl+Shift+Z)` : '重做 (Ctrl+Y / Ctrl+Shift+Z)';
+  }
+  const btnHistoryMenu = $('btnHistoryMenu');
+  if (btnHistoryMenu) {
+    btnHistoryMenu.classList.toggle('on', Boolean(s.canUndo || s.canRedo));
+  }
+}
+
+async function performUndo() {
+  if (!historyManager) return;
+  const entry = await historyManager.undo();
+  if (entry) flash(`已撤销：${entry.label}`);
+}
+
+async function performRedo() {
+  if (!historyManager) return;
+  const entry = await historyManager.redo();
+  if (entry) flash(`已重做：${entry.label}`);
+}
+
+const polyforkManager = createPolyforkSceneManager({
+  THREE,
+  scene,
+  camera,
+  orbit,
+  getModelRoot: () => modelRoot,
+  getModelBounds: () => modelBounds,
+  getHorizonGroundY: () => getHorizonGroundY(),
+  findSupportGroundY: (x, z, refY, baseH) => findSupportGroundY(x, z, refY, baseH),
+  isPointOverViewport: (x, y) => isPointOverViewport(x, y),
+  raycastSceneDropPoint: (x, y) => raycastSceneDropPoint(x, y),
+  selectTarget: (obj) => selectTarget(obj),
+  getSelectedObject: () => selectedObject,
+  getTransformMode: () => state.transformMode,
+  setTransformMode: (m) => setTransformMode(m),
+  updateBoxHelper: () => updateBoxHelper(),
+  markPreviewDirty: () => camPreviewGrid?.markDirty(),
+  onTargetRemoved: (obj) => {
+    camPreviewGrid?.onTargetRemoved?.(obj);
+    animationTimeline?.onPolyforkRemoved?.(obj);
+  },
+  flash: (msg) => flash(msg),
+  onStateChange: () => {
+    storyboardPanel?.refreshPolyforkPlacedList?.();
+    animationTimeline?.refreshSources?.();
+  },
+  onBeforeMutate: () => historyManager?.capture?.() || null,
+  onAfterMutate: (label, beforeSnap) => historyManager?.record?.(label, beforeSnap),
+});
+historyManager = createHistoryManager({
+  maxEntries: 50,
+  captureSnapshot: captureSceneHistorySnapshot,
+  applySnapshot: applySceneHistorySnapshot,
+  onChange: syncUndoRedoUI,
+});
+syncUndoRedoUI();
 let propDragPreview = null;
 let sceneCollider = null;
 
@@ -1230,11 +1532,21 @@ function rebuildSceneCollider() {
   return sceneCollider;
 }
 
+function invalidateAgentWalkGrid() {
+  agentSystem.gridDirty = true;
+  agentSystem.grid = null;
+  agentSystem.gridModelRoot = null;
+  _yrCache.clear();
+}
+
 function refreshAgentWalkGrid() {
+  invalidateAgentWalkGrid();
   if (!agentSystem.items.length || !modelBounds || modelBounds.isEmpty() || !modelRoot) return;
   const firstFp = getCharacterFootprint(agentSystem.items[0]);
   const totalH = firstFp.totalH || getCharacterScaleHeight();
   agentSystem.grid = buildWalkGrid(modelBounds, totalH);
+  agentSystem.gridModelRoot = modelRoot;
+  agentSystem.gridDirty = false;
   for (const g of agentSystem.items) {
     const fp = getCharacterFootprint(g);
     if (sceneCollider) {
@@ -1264,13 +1576,17 @@ function disposePropGroup(g) {
   });
 }
 
-function clearAgents() {
+function clearAgents({ keepGrid = false } = {}) {
   while (agentSystem.root.children.length) {
     const g = agentSystem.root.children.pop();
     disposePropGroup(g);
   }
   agentSystem.items.length = 0;
-  agentSystem.grid = null;
+  if (!keepGrid) {
+    agentSystem.grid = null;
+    agentSystem.gridModelRoot = null;
+    agentSystem.gridDirty = true;
+  }
   agentSystem.t = 0;
 }
 
@@ -1342,9 +1658,12 @@ function pointClear(x, z, grid) {
 
   _ray.ray.direction.copy(_down);
   _ray.near = 0;
+  _ray.far = grid.height * 0.9 + 0.6;
   _ray.ray.origin.set(x, grid.floorY + grid.height * 0.9, z);
-  _ray.ray.far = grid.height * 0.9 + 0.6;
-  const low = modelRoot ? _ray.intersectObject(modelRoot, true) : [];
+  const targets = grid.raycastMeshes || null;
+  const low = targets
+    ? (targets.length ? _ray.intersectObjects(targets, false) : [])
+    : (modelRoot ? _ray.intersectObject(modelRoot, true) : []);
   if (!low.length) {
     grid.clearCache.set(key, false);
     return false;
@@ -1496,6 +1815,13 @@ function buildWalkGrid(bounds, height) {
   const innerZ = Math.max(0.1, sSize.z - 2 * inset);
   const nx = Math.round(THREE.MathUtils.clamp(innerX / cell, 6, 36));
   const nz = Math.round(THREE.MathUtils.clamp(innerZ / cell, 6, 36));
+  const raycastMeshes = [];
+  if (modelRoot) {
+    modelRoot.updateMatrixWorld(true);
+    modelRoot.traverse((o) => {
+      if (o.isMesh && isNodeVisible(o)) raycastMeshes.push(o);
+    });
+  }
   const grid = {
     nx, nz, cell,
     floorY: bounds.min.y + 0.02,
@@ -1507,8 +1833,11 @@ function buildWalkGrid(bounds, height) {
     stepZ: innerZ / (nz - 1),
     idealDist: THREE.MathUtils.clamp(Math.max(size.x, size.z) * 0.35, 1.4, 4.2),
     clearCache: new Map(),
+    edgeCache: new Map(),
     groundY: new Map(),
     surface: new Map(),
+    raycastMeshes,
+    walkableNodes: [],
     namedSurfaces: hasNamedWalkSurfaces(),
     forceOpen: false,
     nodes: [],
@@ -1519,17 +1848,19 @@ function buildWalkGrid(bounds, height) {
   // 忽略屋顶/建筑/树/山，避免河床、地下基座或远山把 floorY 拉偏。
   const groundRe = /^(ground|floor|street|road|plaza|path|lawn|grass|yard|sidewalk|quay|deck|platform)/i;
   const cand = [];
-  if (modelRoot) {
+  if (raycastMeshes.length && grid.namedSurfaces) {
     const rayTop = grid.topY + 1;
-    for (let ix = 0; ix < nx; ix++) {
-      for (let iz = 0; iz < nz; iz++) {
+    // 隔点采样标定主地面高度，将首轮射线量降为 1/4，同时保证统计精度
+    const step = nx * nz > 400 ? 2 : 1;
+    for (let ix = 0; ix < nx; ix += step) {
+      for (let iz = 0; iz < nz; iz += step) {
         const x = originX + ix * grid.stepX;
         const z = originZ + iz * grid.stepZ;
         _ray.ray.origin.set(x, rayTop, z);
         _ray.ray.direction.copy(_down);
         _ray.near = 0;
         _ray.far = rayTop - bounds.min.y + 2;
-        const hits = _ray.intersectObject(modelRoot, true).filter((h) => isNodeVisible(h.object));
+        const hits = _ray.intersectObjects(raycastMeshes, false);
         const gh = hits.find((h) => groundRe.test(h.object.name || ''));
         if (gh) cand.push(gh.point.y);
       }
@@ -1580,16 +1911,33 @@ function buildWalkGrid(bounds, height) {
     grid.clearCache.clear();
     grid.nodes.forEach((n) => { n.walkable = true; });
   }
+  grid.walkableNodes = grid.nodes.filter((n) => n.walkable);
   grid.isClear = (a, b, radius = grid.agentRadius, footY = grid.floorY) => {
-    // 步长取格距的 1/4：确保两格之间的障碍（木箱、压顶石、独立单人模型）一定被采样到
     const steps = Math.max(3, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / (grid.cell * 0.25)));
-    for (let s = 1; s < steps; s++) {
-      const u = s / steps;
-      const px = a.x + (b.x - a.x) * u;
-      const pz = a.z + (b.z - a.z) * u;
-      if (!pointClear(px, pz, grid)) return false;
-      if (propSystem.items.length && isBlockedByCharacters(px, pz, radius, footY, footY + grid.height, propSystem.items, null, 0.05)) {
-        return false;
+    const edgeKey = `${a.x.toFixed(1)},${a.z.toFixed(1)}>${b.x.toFixed(1)},${b.z.toFixed(1)}`;
+    let sceneClear = grid.edgeCache.get(edgeKey);
+    if (sceneClear === undefined) {
+      sceneClear = true;
+      for (let s = 1; s < steps; s++) {
+        const u = s / steps;
+        const px = a.x + (b.x - a.x) * u;
+        const pz = a.z + (b.z - a.z) * u;
+        if (!pointClear(px, pz, grid)) {
+          sceneClear = false;
+          break;
+        }
+      }
+      grid.edgeCache.set(edgeKey, sceneClear);
+    }
+    if (!sceneClear) return false;
+    if (propSystem.items.length) {
+      for (let s = 1; s < steps; s++) {
+        const u = s / steps;
+        const px = a.x + (b.x - a.x) * u;
+        const pz = a.z + (b.z - a.z) * u;
+        if (isBlockedByCharacters(px, pz, radius, footY, footY + grid.height, propSystem.items, null, 0.05)) {
+          return false;
+        }
       }
     }
     return true;
@@ -1623,13 +1971,19 @@ function findPath(grid, start, goal, radius = grid.agentRadius, charH = grid.hei
   const fScore = new Float64Array(N).fill(Infinity);
   const came = new Int32Array(N).fill(-1);
   const closed = new Uint8Array(N);
+  const inOpen = new Uint8Array(N);
   const open = [start.id];
+  inOpen[start.id] = 1;
   gScore[start.id] = 0;
   fScore[start.id] = Math.hypot(start.x - goal.x, start.z - goal.z);
-  while (open.length) {
+  const maxExpansions = Math.max(200, Math.min(800, N));
+  let expansions = 0;
+  while (open.length && expansions < maxExpansions) {
+    expansions++;
     let bi = 0;
     for (let i = 1; i < open.length; i++) if (fScore[open[i]] < fScore[open[bi]]) bi = i;
     const cur = open.splice(bi, 1)[0];
+    inOpen[cur] = 0;
     if (cur === goal.id) {
       const path = [];
       let k = cur;
@@ -1651,14 +2005,17 @@ function findPath(grid, start, goal, radius = grid.agentRadius, charH = grid.hei
       if (ni < 0 || ni >= N || closed[ni] || !grid.nodes[ni].walkable) continue;
       const m = grid.nodes[ni];
       if (ni !== goal.id && !isNodeClearOfProps(m, radius, charH)) continue;
-      // 连线检测：同时检查场景障碍物与已放置的单人模型
+      // 连线检测：优先命中 edgeCache，动态绕行已放置的单人模型
       if (!grid.isClear(n, m, radius, m.groundY ?? grid.floorY)) continue;
       const tentative = gScore[cur] + Math.hypot(m.x - n.x, m.z - n.z);
       if (tentative >= gScore[ni]) continue;
       came[ni] = cur;
       gScore[ni] = tentative;
       fScore[ni] = tentative + Math.hypot(m.x - goal.x, m.z - goal.z);
-      if (!open.includes(ni)) open.push(ni);
+      if (!inOpen[ni]) {
+        inOpen[ni] = 1;
+        open.push(ni);
+      }
     }
   }
   return null;
@@ -1682,10 +2039,11 @@ function simplifyPath(grid, path, radius = grid.agentRadius) {
 /** 目的地偏好：中远距离，避开已有的人、独立单人模型和其他人的目的地 */
 function pickDestination(grid, self, items) {
   const selfFp = getCharacterFootprint(self);
+  const pool = grid.walkableNodes?.length ? grid.walkableNodes : grid.nodes;
   let best = null, bestScore = -Infinity;
   for (let k = 0; k < 28; k++) {
-    const n = grid.nodes[(Math.random() * grid.nodes.length) | 0];
-    if (!n.walkable) continue;
+    const n = pool[(Math.random() * pool.length) | 0];
+    if (!n || !n.walkable) continue;
     if (!isNodeClearOfProps(n, selfFp.radius, selfFp.totalH)) continue;
     const d = Math.hypot(n.x - self.position.x, n.z - self.position.z);
     if (d < grid.cell * 1.6) continue;
@@ -1731,12 +2089,12 @@ function pickStartNode(grid, placed, selfRadius = 0.26, selfH = 1.6) {
   return best || grid.nodes.find((n) => n.walkable && isNodeClearOfProps(n, selfRadius, selfH)) || grid.nodes.find((n) => n.walkable) || grid.nodes[0];
 }
 
-function assignWalk(g) {
+function assignWalk(g, forcedDest = null, { syncGroup = true } = {}) {
   const ai = g.userData.ai;
   const grid = agentSystem.grid;
   if (!grid) return false;
   const fp = getCharacterFootprint(g);
-  const dest = pickDestination(grid, g, agentSystem.items);
+  const dest = forcedDest || pickDestination(grid, g, agentSystem.items);
   if (!dest) { ai.mode = 'idle'; ai.timer = 0.8; return false; }
   const start = nearestNode(grid, g.position.x, g.position.z, fp.radius, fp.totalH);
   const raw = findPath(grid, start, dest, fp.radius, fp.totalH);
@@ -1751,26 +2109,48 @@ function assignWalk(g) {
   ai.stuckStrikes = 0;
   ai.anchorX = g.position.x;
   ai.anchorZ = g.position.z;
+
+  // 若是结伴领队，引导同伴结队走向同一目标附近
+  if (syncGroup && ai.isLeader && ai.groupId >= 0) {
+    const members = agentSystem.items.filter((m) => m !== g && m.userData?.ai?.groupId === ai.groupId);
+    const dirX = dest.x - g.position.x;
+    const dirZ = dest.z - g.position.z;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const rightX = -dirZ / len;
+    const rightZ = dirX / len;
+    members.forEach((m, idx) => {
+      const side = idx % 2 === 0 ? 1 : -1;
+      const rank = Math.floor(idx / 2) + 1;
+      const tx = dest.x + rightX * side * (0.58 + rank * 0.14) - (dirX / len) * (rank * 0.42);
+      const tz = dest.z + rightZ * side * (0.58 + rank * 0.14) - (dirZ / len) * (rank * 0.42);
+      const mFp = getCharacterFootprint(m);
+      const mDest = nearestNode(grid, tx, tz, mFp.radius, mFp.totalH);
+      if (mDest) {
+        m.userData.ai.speed = ai.speed * THREE.MathUtils.randFloat(0.95, 1.04);
+        assignWalk(m, mDest, { syncGroup: false });
+      }
+    });
+  }
   return true;
 }
 
 function computeCharacterTraits(role = 'male', height = 'standard', build = 'standard') {
-  const r = role === 'female' || role === 'child' ? role : 'male';
-  const h = height === 'tall' || height === 'short' ? height : 'standard';
-  const b = build === 'heavy' || build === 'slim' ? build : 'standard';
+  const r = (role === 'female' || role === 'child' || role === 'elder') ? role : 'male';
+  const h = (height === 'tall' || height === 'short') ? height : 'standard';
+  const b = (build === 'heavy' || build === 'slim') ? build : 'standard';
 
-  const roleHeightScale = r === 'child' ? 0.66 : (r === 'female' ? 0.93 : 1.0);
+  const roleHeightScale = r === 'child' ? 0.66 : (r === 'female' ? 0.93 : (r === 'elder' ? 0.91 : 1.0));
   const heightScale = h === 'tall' ? 1.12 : (h === 'short' ? 0.88 : 1.0);
 
-  const roleWidthScale = r === 'child' ? 0.80 : (r === 'female' ? 0.86 : 1.02);
-  const roleDepthScale = r === 'child' ? 0.84 : (r === 'female' ? 0.90 : 1.0);
+  const roleWidthScale = r === 'child' ? 0.80 : (r === 'female' ? 0.86 : (r === 'elder' ? 0.95 : 1.02));
+  const roleDepthScale = r === 'child' ? 0.84 : (r === 'female' ? 0.90 : (r === 'elder' ? 1.04 : 1.0));
   const buildWidthScale = b === 'heavy' ? 1.34 : (b === 'slim' ? 0.78 : 1.0);
   const buildDepthScale = b === 'heavy' ? 1.38 : (b === 'slim' ? 0.76 : 1.0);
 
   const widthScale = roleWidthScale * buildWidthScale;
   const depthScale = roleDepthScale * buildDepthScale;
 
-  let headScale = r === 'child' ? 1.24 : (r === 'female' ? 0.95 : 1.0);
+  let headScale = r === 'child' ? 1.24 : (r === 'female' ? 0.95 : (r === 'elder' ? 1.03 : 1.0));
   if (h === 'tall') headScale *= 0.95;
   if (h === 'short') headScale *= 1.05;
   if (b === 'heavy') headScale *= 1.05;
@@ -2123,11 +2503,17 @@ function resolvePropPlacementCollision(prop) {
   });
 }
 
-function buildAgents(n) {
+function buildAgents(n, { forceGridRebuild = false } = {}) {
   if (selectedObject?.userData?.isWalkingAgent) {
     selectTarget(null);
   }
-  clearAgents();
+  const canReuseGrid = Boolean(
+    !forceGridRebuild
+    && !agentSystem.gridDirty
+    && agentSystem.grid
+    && agentSystem.gridModelRoot === modelRoot
+  );
+  clearAgents({ keepGrid: canReuseGrid });
   camPreviewGrid?.onTargetRemoved?.();
   const toggle = $('chkAgents');
   const enabled = !toggle || toggle.checked;
@@ -2135,63 +2521,136 @@ function buildAgents(n) {
   if (enabled && n > 0) lastAgentCount = n;
   if ($('agentN')) { $('agentN').value = n; $('agentNOut').textContent = n; }
   if ($('agentCount')) $('agentCount').textContent = n;
+  syncAgentPrefsUI(n);
   if (!n || !modelBounds || modelBounds.isEmpty() || !modelRoot) return;
 
   if (!sceneCollider) rebuildSceneCollider();
 
   const s = new THREE.Vector3();
   modelBounds.getSize(s);
-  const totalH = Math.max(0.5, Math.min(s.y * 0.5, 1.8));
-  const headR = totalH * 0.085;
-  const bodyH = totalH - 2 * headR;
-  const grid = buildWalkGrid(modelBounds, totalH);
-  agentSystem.grid = grid;
+  const baseTotalH = Math.max(0.5, Math.min(s.y * 0.5, 1.8));
+  let grid = canReuseGrid ? agentSystem.grid : null;
+  if (!grid) {
+    grid = buildWalkGrid(modelBounds, baseTotalH);
+    agentSystem.grid = grid;
+    agentSystem.gridModelRoot = modelRoot;
+    agentSystem.gridDirty = false;
+  }
   agentSystem.baseSpeed = THREE.MathUtils.clamp(Math.max(s.x, s.z) * 0.085, 0.35, 0.95);
   const cx = (modelBounds.min.x + modelBounds.max.x) / 2;
   const cz = (modelBounds.min.z + modelBounds.max.z) / 2;
-  const style = $('agentStyle')?.value || state.agentStyle || 'default';
+  const style = $('agentStyle')?.value || agentPrefs.style || state.agentStyle || 'default';
   state.agentStyle = style;
-  const spawnRadius = estimateCharacterRadius(totalH);
+  agentPrefs.style = style;
 
-  for (let i = 0; i < n; i++) {
-    const start = pickStartNode(grid, agentSystem.items, spawnRadius, totalH);
-    const g = createAgentMesh(style, totalH, bodyH, headR, i);
+  const roster = planAgentRoster(n, agentPrefs);
+  const groupLeaderMap = new Map();
+  const groupSpeedMap = new Map();
+  const groupWalkingMap = new Map();
+  const groupColorMap = new Map();
 
-    const walking = Math.random() < 0.6;
+  // 先为每组确定领队速度（由组内偏慢成员如儿童/长者决定）与步行状态
+  for (const r of roster) {
+    const gKey = r.groupId >= 0 ? r.groupId : `solo_${r.index}`;
+    const roleSpeedMul = r.role === 'elder' ? 0.68 : (r.role === 'child' ? 0.86 : 1.0);
+    const individualSpeed = agentSystem.baseSpeed * roleSpeedMul * THREE.MathUtils.randFloat(0.84, 1.18);
+    if (!groupSpeedMap.has(gKey) || individualSpeed < groupSpeedMap.get(gKey)) {
+      groupSpeedMap.set(gKey, individualSpeed);
+    }
+    if (!groupWalkingMap.has(gKey)) {
+      groupWalkingMap.set(gKey, Math.random() < 0.62);
+    }
+    if (!groupColorMap.has(gKey)) {
+      groupColorMap.set(gKey, AGENT_COLORS[r.index % AGENT_COLORS.length]);
+    }
+  }
+
+  for (let i = 0; i < roster.length; i++) {
+    const spec = roster[i];
+    const traits = computeCharacterTraits(spec.role, spec.height, spec.build);
+    const agentH = THREE.MathUtils.clamp(baseTotalH * traits.totalHeightScale * spec.heightJitter, 0.36, Math.max(1.2, s.y * 0.72));
+    const headR = agentH * 0.085;
+    const bodyH = agentH - 2 * headR;
+    const spawnRadius = estimateCharacterRadius(agentH, traits);
+
+    const gKey = spec.groupId >= 0 ? spec.groupId : `solo_${spec.index}`;
+    const groupColor = groupColorMap.get(gKey);
+    const baseHex = spec.role === 'elder'
+      ? new THREE.Color(groupColor).lerp(new THREE.Color(0x9a9aa2), 0.38).getHex()
+      : AGENT_COLORS[i % AGENT_COLORS.length];
+
+    const g = createAgentMesh(style, agentH, bodyH, headR, i, {
+      role: spec.role,
+      height: spec.height,
+      build: spec.build,
+      colorHex: baseHex,
+    });
+
+    // 领队挑选新起点；同伴紧挨领队左右/后方生成并自动防重叠分离
+    let startNode;
+    const leaderObj = spec.groupId >= 0 ? groupLeaderMap.get(spec.groupId) : null;
+    if (leaderObj) {
+      const angle = ((spec.memberIdx - 0.5) * 1.45) + (spec.groupId * 0.7);
+      const offsetDist = Math.max(0.55, spawnRadius * 2.5) + Math.floor(spec.memberIdx / 2) * 0.35;
+      const sx = leaderObj.position.x + Math.cos(angle) * offsetDist;
+      const sz = leaderObj.position.z + Math.sin(angle) * offsetDist;
+      startNode = nearestNode(grid, sx, sz, spawnRadius, agentH) || pickStartNode(grid, agentSystem.items, spawnRadius, agentH);
+    } else {
+      startNode = pickStartNode(grid, agentSystem.items, spawnRadius, agentH);
+    }
+
+    const walking = Boolean(groupWalkingMap.get(gKey));
+    const speed = groupSpeedMap.get(gKey) || agentSystem.baseSpeed;
     const ai = {
       mode: walking ? 'walk' : 'idle',
       timer: walking ? 0 : THREE.MathUtils.randFloat(2, 9),
-      speed: agentSystem.baseSpeed * THREE.MathUtils.randFloat(0.75, 1.3),
+      speed,
       path: [], idx: 0, target: null,
       walkPhase: Math.random() * Math.PI * 2,
       stuckTimer: 0,
       stuckStrikes: 0,
-      anchorX: start.x,
-      anchorZ: start.z,
+      anchorX: startNode.x,
+      anchorZ: startNode.z,
+      groupId: spec.groupId,
+      isLeader: spec.isLeader,
+      role: spec.role,
+      isElder: spec.role === 'elder',
     };
     g.userData.ai = ai;
     g.userData.phase = Math.random() * Math.PI * 2;
-    // 立即落位：第一帧就不会堆在原点，并对周围人/场景/单人模型做分离兜底
-    ai.baseY = start.groundY ?? grid.floorY;
-    g.position.set(start.x, ai.baseY, start.z);
-    resolveCharacterPlacement(g.position, spawnRadius, totalH, {
+    ai.baseY = startNode.groundY ?? grid.floorY;
+    g.position.set(startNode.x, ai.baseY, startNode.z);
+    resolveCharacterPlacement(g.position, spawnRadius, agentH, {
       sceneCollider,
       otherCharacters: [...agentSystem.items, ...propSystem.items],
       pad: 0.06,
-      iterations: 3,
+      iterations: 4,
     });
     ai.anchorX = g.position.x;
     ai.anchorZ = g.position.z;
-    g.rotation.y = Math.atan2(cx - g.position.x, cz - g.position.z);
+    g.rotation.y = leaderObj ? leaderObj.rotation.y : Math.atan2(cx - g.position.x, cz - g.position.z);
+
+    if (spec.groupId >= 0 && spec.isLeader) {
+      groupLeaderMap.set(spec.groupId, g);
+    }
+
+    const traitTag = `${roleLabelZh(spec.role)}${spec.groupId >= 0 ? ` · 结伴${spec.groupId + 1}` : ''}`;
     g.name = `agent_character_${i + 1}`;
     g.userData.isWalkingAgent = true;
-    g.userData.agentLabel = `走动人物 ${i + 1}`;
+    g.userData.agentLabel = `走动人物 ${i + 1}（${traitTag}）`;
     g.traverse((o) => {
       if (o.isMesh) o.userData.walkingAgentRoot = g;
     });
     agentSystem.root.add(g);
     agentSystem.items.push(g);
-    if (walking) assignWalk(g);
+  }
+
+  // 所有成员就位后再由各组领队统一下发路径，保证同伴同步同行
+  for (const g of agentSystem.items) {
+    const ai = g.userData.ai;
+    if (ai.mode === 'walk' && (ai.groupId < 0 || ai.isLeader)) {
+      assignWalk(g);
+    }
   }
   updateBoxHelper();
 }
@@ -2519,7 +2978,7 @@ function isPointOverViewport(clientX, clientY) {
   }
   const el = document.elementFromPoint(clientX, clientY);
   if (!el) return false;
-  return !el.closest('#panel, #storyboardPanel, #topbar, #camPreviewDock, .overlay, .panel-toggle-btn, .storyboard-toggle-btn, .cam-preset-popover, .mat-popover');
+  return !el.closest('#panel, #storyboardPanel, #topbar, #camPreviewDock, #animationTimeline, .overlay, .panel-toggle-btn, .storyboard-toggle-btn, .cam-preset-popover, .mat-popover');
 }
 
 const _dropRay = new THREE.Raycaster();
@@ -2758,6 +3217,9 @@ function restorePlacedProps(list, { silent = true, skipSave = false } = {}) {
     storyboardPanel?.refreshContextStrip();
   }
   camPreviewGrid?.markDirty();
+  if (state.matScopeCharacter && state.matViewMode !== 'original') {
+    applyMaterialViewMode(state.matViewMode, { silent: true });
+  }
   if (!skipSave) saveScenePlacedProps();
   if (!silent && propSystem.items.length) {
     flash(`已同步恢复 ${propSystem.items.length} 个人物模型`);
@@ -2838,6 +3300,7 @@ function dropPropAt(styleOrConfig, clientX, clientY) {
     }
   });
 
+  const beforeSnap = historyManager?.capture?.() || null;
   prop.position.copy(pt);
   prop.rotation.y = Math.atan2(camera.position.x - pt.x, camera.position.z - pt.z);
   propSystem.root.add(prop);
@@ -2851,8 +3314,12 @@ function dropPropAt(styleOrConfig, clientX, clientY) {
     storyboardPanel?.refreshContextStrip();
   }
   updateBoxHelper();
+  if (state.matScopeCharacter && state.matViewMode !== 'original') {
+    applyMaterialViewMode(state.matViewMode, { silent: true });
+  }
   camPreviewGrid?.markDirty();
   saveScenePlacedProps();
+  if (beforeSnap) historyManager.record(`添加「${prop.userData.propLabel}」`, beforeSnap);
   const snappedMsg = Math.abs(pt.y - getHorizonGroundY()) <= 0.005 ? '，已吸附地平线地面' : '';
   const avoidMsg = collisionAdjusted ? '，已自动避开碰撞重叠' : '';
   flash(`已放入 ${prop.userData.propLabel}${snappedMsg}${avoidMsg}（G移动 / R旋转 / S缩放）`);
@@ -2864,6 +3331,7 @@ function removePlacedProp(prop, { silent = false } = {}) {
   const idx = propSystem.items.indexOf(prop);
   if (idx < 0) return false;
   const label = prop.userData?.propLabel || prop.name;
+  const beforeSnap = silent ? null : (historyManager?.capture?.() || null);
   propSystem.items.splice(idx, 1);
   propSystem.root.remove(prop);
   disposePropGroup(prop);
@@ -2876,6 +3344,7 @@ function removePlacedProp(prop, { silent = false } = {}) {
   camPreviewGrid?.onTargetRemoved?.(prop);
   camPreviewGrid?.markDirty();
   saveScenePlacedProps();
+  if (beforeSnap) historyManager.record(`删除「${label}」`, beforeSnap);
   if (!silent) flash(`已删除 ${label}`);
   return true;
 }
@@ -2886,6 +3355,7 @@ function clearPlacedProps({ silent = false, skipSave = false } = {}) {
     if (!skipSave) saveScenePlacedProps();
     return;
   }
+  const beforeSnap = silent ? null : (historyManager?.capture?.() || null);
   const selectedWasProp = Boolean(selectedObject?.userData?.isStandaloneProp);
   while (propSystem.items.length) {
     const g = propSystem.items.pop();
@@ -2902,6 +3372,7 @@ function clearPlacedProps({ silent = false, skipSave = false } = {}) {
   camPreviewGrid?.onTargetRemoved?.();
   camPreviewGrid?.markDirty();
   if (!skipSave) saveScenePlacedProps();
+  if (beforeSnap) historyManager.record('清空人物模型', beforeSnap);
   if (!silent) flash('已清空全部手动摆放的人物模型');
 }
 
@@ -2916,15 +3387,20 @@ function updateAgents(dt) {
   for (let i = 0; i < items.length; i++) {
     const g = items[i];
     const ai = g.userData.ai;
+    if (ai?._timelineControlled) continue;
     const rig = g.userData.rig;
     const fp = getCharacterFootprint(g);
 
+    const isFollower = ai.groupId >= 0 && !ai.isLeader;
     if (ai.mode === 'idle') {
       ai.baseY = ai.baseY ?? grid.floorY;
       g.position.y = ai.baseY;
       relaxAgentRig(rig, dt);
       ai.timer -= dt;
-      if (ai.timer <= 0) assignWalk(g);
+      if (ai.timer <= 0) {
+        if (isFollower) ai.timer = 1.2;
+        else assignWalk(g);
+      }
       continue;
     }
 
@@ -2934,7 +3410,8 @@ function updateAgents(dt) {
       relaxAgentRig(rig, dt);
       ai.timer -= dt;
       if (ai.timer <= 0) {
-        if (Math.random() < 0.8) assignWalk(g);
+        if (isFollower) { ai.mode = 'idle'; ai.timer = 1.2; }
+        else if (Math.random() < 0.8) assignWalk(g);
         else { ai.mode = 'idle'; ai.timer = THREE.MathUtils.randFloat(2, 7); }
       }
       continue;
@@ -3089,10 +3566,12 @@ function updateAgents(dt) {
     // 2) 人物 vs 人物成对分离
     for (let i = 0; i < items.length; i++) {
       const a = items[i];
+      if (a.userData.ai?._timelineControlled) continue;
       const aFp = getCharacterFootprint(a);
       const aMoving = a.userData.ai?.mode === 'walk';
       for (let j = i + 1; j < items.length; j++) {
         const b = items[j];
+        if (b.userData.ai?._timelineControlled) continue;
         const bFp = getCharacterFootprint(b);
         if (!verticalBandsOverlap(aFp.minY, aFp.maxY, bFp.minY, bFp.maxY)) continue;
         const minDist = aFp.radius + bFp.radius + 0.04;
@@ -3131,6 +3610,7 @@ function updateAgents(dt) {
     if (sceneCollider) {
       for (let i = 0; i < items.length; i++) {
         const g = items[i];
+        if (g.userData.ai?._timelineControlled) continue;
         const fp = getCharacterFootprint(g);
         const footY = g.userData.ai?.baseY ?? g.position.y;
         sceneCollider.resolveCircleXZ(g.position, fp.radius, footY, fp.totalH, { iterations: 2 });
@@ -3142,7 +3622,7 @@ function updateAgents(dt) {
   for (let i = 0; i < items.length; i++) {
     const g = items[i];
     const ai = g.userData.ai;
-    if (!ai || ai.mode !== 'walk') continue;
+    if (!ai || ai._timelineControlled || ai.mode !== 'walk') continue;
     ai.stuckTimer = (ai.stuckTimer || 0) + dt;
     if (ai.stuckTimer >= 0.9) {
       const moved = Math.hypot(g.position.x - (ai.anchorX ?? g.position.x), g.position.z - (ai.anchorZ ?? g.position.z));
@@ -3175,6 +3655,7 @@ function loadModel(url, name) {
   new GLTFLoader().load(url, (gltf) => {
     if (modelRoot) { scene.remove(modelRoot); disposeScene(modelRoot); }
     modelRoot = gltf.scene;
+    modelAnimations = Array.isArray(gltf.animations) ? gltf.animations : [];
     modelRoot.updateMatrixWorld(true);
     scene.add(modelRoot);
 
@@ -3205,12 +3686,15 @@ function loadModel(url, name) {
     applyClip();
 
     rebuildSceneCollider();
-    buildAgents(Q.has('agents') ? (+Q.get('agents') || 0) : (+$('agentN').value || 0));
+    invalidateAgentWalkGrid();
+    buildAgents(Q.has('agents') ? (+Q.get('agents') || 0) : (+$('agentN').value || 0), { forceGridRebuild: true });
     weatherSystem.syncBounds(modelBounds);
     applySun();
     selectedObject = null;
     activeMatSlot = 0;
     loadScenePlacedProps(name);
+    polyforkManager.load(name);
+    historyManager?.reset?.();
     syncMaterialInspector();
     refreshViewportHelpers();
     setTransformMode(state.transformMode);
@@ -3223,6 +3707,7 @@ function loadModel(url, name) {
     camPreviewGrid?.resetTargetLock?.();
     camPreviewGrid?.markDirty();
     storyboardPanel?.setModelKey(name);
+    animationTimeline?.setModelScene(modelRoot, modelAnimations, name);
 
     if (AUTO_SHOT) {
       // 等环境/阴影烘焙完成后自动下载一帧，便于批量截图
@@ -3271,6 +3756,7 @@ function classifyDirectorTarget(obj) {
 function getDirectorTargetLabel(obj) {
   if (!obj) return '';
   if (obj.userData?.propLabel) return obj.userData.propLabel;
+  if (obj.userData?.polyforkLabel) return obj.userData.polyforkLabel;
   if (obj.userData?.agentLabel) return obj.userData.agentLabel;
   return prettyNodeName(obj.name || '(未命名)', 0, 1);
 }
@@ -3698,6 +4184,245 @@ function captureCleanThumbnail(thumbW = 320, thumbH = 180) {
     renderFrame();
   }
   return dataUrl;
+}
+
+async function pickSupportedVideoEncoderConfig(width, height, fps) {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
+  const candidates = ['avc1.4d0028', 'avc1.640028', 'avc1.42001f'];
+  const bitrate = Math.min(8_000_000, Math.max(2_000_000, Math.round(width * height * fps * 0.16)));
+  for (const codec of candidates) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+      });
+      if (support?.supported) {
+        return {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          latencyMode: 'quality',
+        };
+      }
+    } catch {
+      // 忽略当前 codec 不支持
+    }
+  }
+  return null;
+}
+
+async function exportTimelineAnimationVideo({ onProgress, signal } = {}) {
+  if (!animationTimeline) {
+    throw new Error('动画时间轴尚未就绪');
+  }
+  const tlState = animationTimeline.getState?.() || {};
+  const fps = 24;
+  const duration = Math.max(0.5, Number(tlState.duration) || 6);
+  const totalFrames = Math.max(2, Math.round(duration * fps));
+
+  const srcW = Math.max(2, canvas.width || VIEW_W || 1280);
+  const srcH = Math.max(2, canvas.height || VIEW_H || 720);
+  const targetAspect = state.showFrameGuide ? getLensAspectValue() : (srcW / srcH);
+  const { sx, sy, sw, sh } = computeCropRect(srcW, srcH, targetAspect);
+
+  const cropAspect = sw / Math.max(1, sh);
+  const maxW = 1280;
+  const maxH = 720;
+  let outW = sw;
+  let outH = sh;
+  if (outW > maxW) {
+    outW = maxW;
+    outH = Math.round(outW / cropAspect);
+  }
+  if (outH > maxH) {
+    outH = maxH;
+    outW = Math.round(outH * cropAspect);
+  }
+  outW = Math.max(2, Math.floor(outW / 2) * 2);
+  outH = Math.max(2, Math.floor(outH / 2) * 2);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = outW;
+  outCanvas.height = outH;
+  const outCtx = outCanvas.getContext('2d', { alpha: false });
+  if (!outCtx) throw new Error('无法创建离屏导出画布');
+
+  const wasPlaying = Boolean(tlState.isPlaying);
+  const savedTime = Number(tlState.currentTime) || 0;
+  const savedCamPos = camera.position.clone();
+  const savedCamQuat = camera.quaternion.clone();
+  const savedTarget = orbit.target.clone();
+  const savedFov = camera.fov;
+  const savedRoll = state.camRoll;
+  const savedTransformVis = transformHelper.visible;
+  const savedAutoOrbit = orbit.autoRotate;
+
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      const abortErr = new Error('导出已取消');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+  };
+
+  const renderFrameToOutCanvas = (frameIdx) => {
+    const t = totalFrames > 1 ? Math.min(duration, (frameIdx / (totalFrames - 1)) * duration) : 0;
+    animationTimeline.seekTo(t, { apply: true, notifyShot: false });
+    if (state.matViewMode === 'hologram' && hologramOverrideMat) {
+      hologramOverrideMat.uniforms.uTime.value = t;
+    }
+    renderSingleMainFrame();
+    outCtx.fillStyle = '#0d0d0e';
+    outCtx.fillRect(0, 0, outW, outH);
+    outCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, outW, outH);
+  };
+
+  try {
+    if (wasPlaying) animationTimeline.pause?.();
+    orbit.autoRotate = false;
+    transformHelper.visible = false;
+    jointGizmo?.setSuppressed(true);
+    selectionOutline.setSuppressed(true);
+
+    const encConfig = await pickSupportedVideoEncoderConfig(outW, outH, fps);
+    if (encConfig) {
+      const target = new ArrayBufferTarget();
+      const muxer = new Muxer({
+        target,
+        video: {
+          codec: 'avc',
+          width: outW,
+          height: outH,
+        },
+        fastStart: 'in-memory',
+      });
+      let encodeError = null;
+      const encoder = new VideoEncoder({
+        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+        error: (err) => {
+          encodeError = err || new Error('视频编码器错误');
+        },
+      });
+      encoder.configure(encConfig);
+      const frameDurationUs = Math.round(1_000_000 / fps);
+
+      try {
+        for (let i = 0; i < totalFrames; i += 1) {
+          throwIfAborted();
+          if (encodeError) throw encodeError;
+          renderFrameToOutCanvas(i);
+          const timestampUs = i * frameDurationUs;
+          const vFrame = new VideoFrame(outCanvas, {
+            timestamp: timestampUs,
+            duration: frameDurationUs,
+          });
+          encoder.encode(vFrame, { keyFrame: i % (fps * 2) === 0 });
+          vFrame.close();
+
+          onProgress?.({
+            phase: 'render',
+            current: i + 1,
+            total: totalFrames,
+            ratio: ((i + 1) / totalFrames) * 0.92,
+          });
+          // 让出主线程以保持进度条刷新与取消按钮响应
+          while (encoder.encodeQueueSize > 8 && !encodeError && !signal?.aborted) {
+            await new Promise((r) => setTimeout(r, 8));
+          }
+          await new Promise((r) => setTimeout(r, 0));
+        }
+
+        throwIfAborted();
+        if (encodeError) throw encodeError;
+        onProgress?.({ phase: 'mux', current: totalFrames, total: totalFrames, ratio: 0.96 });
+        await encoder.flush();
+        if (encodeError) throw encodeError;
+        muxer.finalize();
+      } finally {
+        try {
+          if (encoder.state !== 'closed') encoder.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+
+      const blob = new Blob([target.buffer], { type: 'video/mp4' });
+      onProgress?.({ phase: 'mux', current: totalFrames, total: totalFrames, ratio: 1 });
+      return { blob, ext: 'mp4', width: outW, height: outH, fps, duration, frames: totalFrames };
+    }
+
+    // 回退方案：浏览器不支持 WebCodecs H.264 时使用 MediaRecorder
+    if (typeof MediaRecorder === 'undefined' || typeof outCanvas.captureStream !== 'function') {
+      throw new Error('当前浏览器不支持视频编码导出，请使用新版 Chrome 或 Edge');
+    }
+    const mimeCandidates = [
+      { mime: 'video/mp4;codecs=avc1', ext: 'mp4' },
+      { mime: 'video/mp4', ext: 'mp4' },
+      { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+      { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+      { mime: 'video/webm', ext: 'webm' },
+    ];
+    const picked = mimeCandidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) || { mime: '', ext: 'webm' };
+    const stream = outCanvas.captureStream(0);
+    const track = stream.getVideoTracks()[0];
+    const chunks = [];
+    const recorder = new MediaRecorder(
+      stream,
+      picked.mime ? { mimeType: picked.mime, videoBitsPerSecond: 4_000_000 } : { videoBitsPerSecond: 4_000_000 }
+    );
+    const stopPromise = new Promise((resolve, reject) => {
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+      recorder.onerror = (e) => reject(e.error || new Error('录制视频失败'));
+      recorder.onstop = () => resolve();
+    });
+    recorder.start();
+    const frameIntervalMs = Math.round(1000 / fps);
+    try {
+      for (let i = 0; i < totalFrames; i += 1) {
+        throwIfAborted();
+        renderFrameToOutCanvas(i);
+        if (typeof track?.requestFrame === 'function') track.requestFrame();
+        onProgress?.({
+          phase: 'render',
+          current: i + 1,
+          total: totalFrames,
+          ratio: ((i + 1) / totalFrames) * 0.95,
+        });
+        await new Promise((r) => setTimeout(r, frameIntervalMs));
+      }
+      throwIfAborted();
+      onProgress?.({ phase: 'mux', current: totalFrames, total: totalFrames, ratio: 0.98 });
+    } finally {
+      if (recorder.state !== 'inactive') recorder.stop();
+      await stopPromise;
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    const finalMime = picked.mime || 'video/webm';
+    const blob = new Blob(chunks, { type: finalMime });
+    onProgress?.({ phase: 'mux', current: totalFrames, total: totalFrames, ratio: 1 });
+    return { blob, ext: picked.ext, width: outW, height: outH, fps, duration, frames: totalFrames };
+  } finally {
+    transformHelper.visible = savedTransformVis;
+    orbit.autoRotate = savedAutoOrbit;
+    jointGizmo?.setSuppressed(false);
+    selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
+    animationTimeline.seekTo(savedTime, { apply: true, notifyShot: false });
+    camera.position.copy(savedCamPos);
+    camera.quaternion.copy(savedCamQuat);
+    orbit.target.copy(savedTarget);
+    camera.fov = savedFov;
+    camera.updateProjectionMatrix();
+    state.camRoll = savedRoll;
+    if (wasPlaying) animationTimeline.play?.();
+    renderFrame();
+  }
 }
 
 function inferCurrentShotSize() {
@@ -4460,6 +5185,9 @@ function interruptCameraTransitionByUser() {
   if (storyboardPanel?.isPlaying()) {
     storyboardPanel.stopPlayback();
   }
+  if (animationTimeline?.isDrivingCamera?.()) {
+    animationTimeline.pause();
+  }
 }
 
 function startCameraTransition(targetPose, { durationMs = 720, onComplete = null } = {}) {
@@ -4648,6 +5376,7 @@ function computeWholeSceneBounds() {
   if (box.isEmpty() && modelRoot) addSubtree(modelRoot, false);
   addSubtree(agentSystem.root, true);
   addSubtree(propSystem.root, true);
+  addSubtree(polyforkManager?.root, true);
   if (box.isEmpty() && modelBounds && !modelBounds.isEmpty()) {
     box.copy(modelBounds);
   }
@@ -4748,8 +5477,8 @@ const _depthVec = new THREE.Vector3();
 function isInsideCharacterSystem(obj) {
   let cur = obj;
   while (cur) {
-    if (cur === propSystem?.root || cur === agentSystem?.root) return true;
-    if (cur.userData?.isStandaloneProp) return true;
+    if (cur === propSystem?.root || cur === agentSystem?.root || cur === polyforkManager?.root) return true;
+    if (cur.userData?.isStandaloneProp || cur.userData?.isPolyforkAsset) return true;
     cur = cur.parent;
   }
   return false;
@@ -4989,7 +5718,16 @@ function makeIdColorMaterial(index, origMat) {
 }
 
 let _idMeshSeq = 0;
-function applyMaterialViewModeToRoot(root) {
+function isInsidePolyforkSystem(obj) {
+  let cur = obj;
+  while (cur) {
+    if (cur === polyforkManager?.root || cur.userData?.isPolyforkAsset) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function applyMaterialViewModeToRoot(root, { includeCharacters = false } = {}) {
   if (!root) return;
   const mode = state.matViewMode;
   if (mode === 'original') {
@@ -5007,7 +5745,8 @@ function applyMaterialViewModeToRoot(root) {
           : null;
 
   root.traverse((o) => {
-    if (!o.isMesh || isInsideCharacterSystem(o)) return;
+    if (!o.isMesh || isInsidePolyforkSystem(o)) return;
+    if (!includeCharacters && isInsideCharacterSystem(o)) return;
     if (!origMaterialMap.has(o)) origMaterialMap.set(o, o.material);
     if (singleMat) {
       o.material = singleMat;
@@ -5020,23 +5759,28 @@ function applyMaterialViewModeToRoot(root) {
 
 function syncMaterialModeUI() {
   const mode = state.matViewMode || 'original';
+  const hasScope = Boolean(state.matScopeScene || state.matScopeCharacter);
   const trigger = $('btnToggleMaterial');
   if (trigger) {
-    trigger.classList.toggle('on', mode !== 'original');
+    trigger.classList.toggle('on', mode !== 'original' && hasScope);
   }
   document.querySelectorAll('#materialPopover .mat-mode-btn').forEach((btn) => {
     const active = btn.dataset.matmode === mode;
     btn.classList.toggle('on', active);
     btn.setAttribute('aria-checked', String(active));
   });
+  const chkScene = $('chkMatScopeScene');
+  if (chkScene) chkScene.checked = Boolean(state.matScopeScene);
+  const chkChar = $('chkMatScopeCharacter');
+  if (chkChar) chkChar.checked = Boolean(state.matScopeCharacter);
 }
 
-function positionMaterialPopover() {
-  const pop = $('materialPopover');
-  const trigger = $('btnToggleMaterial');
+function positionAnchoredPopover(popId, triggerId, fallbackWidth = 160) {
+  const pop = $(popId);
+  const trigger = $(triggerId);
   if (!pop || !trigger || pop.classList.contains('hidden')) return;
   const r = trigger.getBoundingClientRect();
-  const popW = pop.offsetWidth || 320;
+  const popW = pop.offsetWidth || fallbackWidth;
   const cx = r.left + r.width / 2;
   const minCenter = popW / 2 + 8;
   const maxCenter = window.innerWidth - popW / 2 - 8;
@@ -5045,14 +5789,79 @@ function positionMaterialPopover() {
   pop.style.top = `${Math.round(r.bottom + 8)}px`;
 }
 
-function toggleMaterialPopover(forceOpen = null) {
-  const pop = $('materialPopover');
-  const trigger = $('btnToggleMaterial');
+function positionMaterialPopover() {
+  positionAnchoredPopover('materialPopover', 'btnToggleMaterial', 320);
+}
+
+function positionAllTopbarPopovers() {
+  positionAnchoredPopover('materialPopover', 'btnToggleMaterial', 320);
+  positionAnchoredPopover('historyPopover', 'btnHistoryMenu', 164);
+  positionAnchoredPopover('displayPopover', 'btnDisplayMenu', 156);
+}
+
+function closeTopbarPopovers(exceptPopId = '') {
+  const defs = [
+    ['materialPopover', 'btnToggleMaterial'],
+    ['historyPopover', 'btnHistoryMenu'],
+    ['displayPopover', 'btnDisplayMenu'],
+  ];
+  for (const [popId, trigId] of defs) {
+    if (popId === exceptPopId) continue;
+    const pop = $(popId);
+    const trigger = $(trigId);
+    if (pop && !pop.classList.contains('hidden')) {
+      pop.classList.add('hidden');
+    }
+    trigger?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleAnchoredPopover(popId, triggerId, fallbackWidth = 160, forceOpen = null) {
+  const pop = $(popId);
+  const trigger = $(triggerId);
   if (!pop || !trigger) return;
   const open = forceOpen === null ? pop.classList.contains('hidden') : Boolean(forceOpen);
+  if (open) closeTopbarPopovers(popId);
   pop.classList.toggle('hidden', !open);
   trigger.setAttribute('aria-expanded', String(open));
-  if (open) positionMaterialPopover();
+  if (open) positionAnchoredPopover(popId, triggerId, fallbackWidth);
+}
+
+function toggleMaterialPopover(forceOpen = null) {
+  toggleAnchoredPopover('materialPopover', 'btnToggleMaterial', 320, forceOpen);
+}
+
+function toggleHistoryPopover(forceOpen = null) {
+  toggleAnchoredPopover('historyPopover', 'btnHistoryMenu', 164, forceOpen);
+}
+
+function toggleDisplayPopover(forceOpen = null) {
+  toggleAnchoredPopover('displayPopover', 'btnDisplayMenu', 156, forceOpen);
+}
+
+function syncDisplayMenuBadge() {
+  const items = [
+    ['btnToggleGrid', Boolean(state.showGrid)],
+    ['btnToggleAxes', Boolean(state.showAxes)],
+    ['btnToggleBbox', Boolean(state.showBbox)],
+    ['btnToggleSkeleton', Boolean(state.showSkeleton)],
+    ['btnToggleWireframe', Boolean(state.showWireframe)],
+  ];
+  let count = 0;
+  for (const [id, on] of items) {
+    if (on) count += 1;
+    const el = $(id);
+    if (el) {
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-checked', String(on));
+    }
+  }
+  const badge = $('displayMenuBadge');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  }
+  $('btnDisplayMenu')?.classList.toggle('on', count > 0);
 }
 
 const VALID_MAT_MODES = new Set(['original', 'idcolor', 'depth', 'hologram', 'glass', 'brushed']);
@@ -5187,7 +5996,11 @@ function startMaterialTransition(targetMode) {
 function applyMaterialViewMode(mode = 'original', { reshuffleId = false, silent = false } = {}) {
   const next = VALID_MAT_MODES.has(mode) ? mode : 'original';
   const prevMode = state.matViewMode;
-  const shouldAnimate = !silent && Boolean(modelRoot) && (prevMode !== next || (next === 'idcolor' && reshuffleId));
+  const hasScope = Boolean(state.matScopeScene || state.matScopeCharacter);
+  const shouldAnimate = !silent
+    && (Boolean(modelRoot) || propSystem.items.length > 0 || agentSystem.items.length > 0)
+    && hasScope
+    && (prevMode !== next || (next === 'idcolor' && reshuffleId));
   if (shouldAnimate) {
     startMaterialTransition(next);
   }
@@ -5198,23 +6011,28 @@ function applyMaterialViewMode(mode = 'original', { reshuffleId = false, silent 
   clearIdOverrideMats();
   _idMeshSeq = 0;
 
-  // 严格仅作用于场景模型 modelRoot，确保人物样式与摆放人物保持原材质不受影响
   if (modelRoot) {
-    if (next === 'original') {
+    if (next === 'original' || !state.matScopeScene) {
       restoreOriginalMaterials(modelRoot);
     } else {
-      applyMaterialViewModeToRoot(modelRoot);
+      applyMaterialViewModeToRoot(modelRoot, { includeCharacters: false });
     }
   }
-  // 防护：确保人物系统与摆放人物始终保持各自原始材质
-  restoreOriginalMaterials(propSystem?.root);
-  restoreOriginalMaterials(agentSystem?.root);
+  if (next === 'original' || !state.matScopeCharacter) {
+    restoreOriginalMaterials(propSystem?.root);
+    restoreOriginalMaterials(agentSystem?.root);
+  } else {
+    applyMaterialViewModeToRoot(propSystem?.root, { includeCharacters: true });
+    applyMaterialViewModeToRoot(agentSystem?.root, { includeCharacters: true });
+  }
+  // Polyfork 资产始终保持各自原始材质
+  restoreOriginalMaterials(polyforkManager?.root);
 
-  if (next === 'depth') {
+  if (next === 'depth' && hasScope) {
     if (sky) sky.visible = false;
     scene.background = new THREE.Color('#000000');
     updateDepthRangeForCamera(camera);
-  } else if (next === 'hologram') {
+  } else if (next === 'hologram' && hasScope) {
     if (sky) sky.visible = false;
     scene.background = new THREE.Color('#071018');
   } else {
@@ -5226,13 +6044,20 @@ function applyMaterialViewMode(mode = 'original', { reshuffleId = false, silent 
   camPreviewGrid?.markDirty();
 
   if (!silent) {
+    const scopeLabel = state.matScopeScene && state.matScopeCharacter
+      ? '场景与人物材质'
+      : state.matScopeScene
+        ? '场景材质'
+        : state.matScopeCharacter
+          ? '人物材质'
+          : '材质（未勾选作用对象）';
     const labels = {
-      original: '场景材质：原始材质',
-      idcolor: reshuffleId ? '场景材质：已刷新随机分色' : '场景材质：随机分色',
-      depth: '场景材质：深度图（近白远黑）',
-      hologram: '场景材质：全息网格',
-      glass: '场景材质：半透明玻璃',
-      brushed: '场景材质：金属拉丝',
+      original: `${scopeLabel}：原始材质`,
+      idcolor: reshuffleId ? `${scopeLabel}：已刷新随机分色` : `${scopeLabel}：随机分色`,
+      depth: `${scopeLabel}：深度图（近白远黑）`,
+      hologram: `${scopeLabel}：全息网格`,
+      glass: `${scopeLabel}：半透明玻璃`,
+      brushed: `${scopeLabel}：金属拉丝`,
     };
     flash(labels[next]);
   }
@@ -5255,13 +6080,18 @@ function syncObjectTransformHelper() {
   );
   const isWalkingAgent = Boolean(selectedObject?.userData?.isWalkingAgent);
   const target = selectedObject || modelRoot;
-  if (poseActive || isWalkingAgent || state.transformMode === 'select' || !target) {
+  const attached = Boolean(target && isObjectAttachedToScene(target));
+  if (poseActive || isWalkingAgent || state.transformMode === 'select' || !attached) {
     transformControls.detach();
     transformHelper.visible = false;
   } else {
+    transformControls.enabled = true;
     transformControls.setMode(state.transformMode);
-    transformControls.attach(target);
+    if (transformControls.object !== target) {
+      transformControls.attach(target);
+    }
     transformHelper.visible = true;
+    transformHelper.updateMatrixWorld(true);
   }
   jointGizmo?.sync();
 }
@@ -5273,6 +6103,7 @@ function setTransformMode(mode) {
   });
   syncObjectTransformHelper();
   storyboardPanel?.refreshContextStrip();
+  storyboardPanel?.refreshPolyforkPlacedList?.();
 }
 
 function toggleTransformSpace() {
@@ -5419,21 +6250,24 @@ function syncMaterialInspector() {
 }
 
 function selectTarget(obj) {
-  selectedObject = obj;
+  const normalized = obj ? (polyforkManager?.findPolyforkRoot?.(obj) || obj) : null;
+  selectedObject = normalized;
   activeMatSlot = 0;
   updateBoxHelper();
   syncMaterialInspector();
   storyboardPanel?.refreshContextStrip();
+  storyboardPanel?.refreshPolyforkPlacedList?.();
   syncObjectTransformHelper();
   camPreviewGrid?.onSelectionChanged?.(
-    obj
+    normalized
       ? {
-          object: obj,
-          kind: classifyDirectorTarget(obj),
-          label: getDirectorTargetLabel(obj),
+          object: normalized,
+          kind: classifyDirectorTarget(normalized),
+          label: getDirectorTargetLabel(normalized),
         }
       : null
   );
+  animationTimeline?.refreshTarget?.();
 }
 
 function setCleanPreview(on, { announce = false } = {}) {
@@ -5443,7 +6277,7 @@ function setCleanPreview(on, { announce = false } = {}) {
   selectionOutline.setSuppressed(Boolean(state.cleanPreview || camPreviewGrid?.isSwapped?.()));
   if (state.cleanPreview) {
     toggleLensAspectMenu(false);
-    toggleMaterialPopover(false);
+    closeTopbarPopovers();
   }
   if (announce) {
     flash(state.cleanPreview ? '已进入纯净预览 (C · Esc 退出)' : '已退出纯净预览 (C)');
@@ -5452,32 +6286,68 @@ function setCleanPreview(on, { announce = false } = {}) {
 
 transformControls.addEventListener('dragging-changed', (e) => {
   isGizmoDragging = e.value;
+  if (e.value) {
+    dragging = false;
+    dragButton = -1;
+    clickStart = null;
+    pendingGizmoBeforeSnap = historyManager?.capture?.() || null;
+  }
   if (state.camMode === 'orbit') orbit.enabled = !e.value;
-  if (!e.value && selectedObject?.userData?.isStandaloneProp) {
-    separateAgentsFromProp(selectedObject);
-    saveScenePlacedProps();
-  } else if (!e.value && !selectedObject && modelRoot) {
-    rebuildSceneCollider();
-    refreshAgentWalkGrid();
+  const selPf = polyforkManager?.findPolyforkRoot?.(selectedObject);
+  if (!e.value) {
+    const modeLabel = state.transformMode === 'rotate' ? '旋转' : state.transformMode === 'scale' ? '缩放' : '移动';
+    if (selectedObject?.userData?.isStandaloneProp) {
+      separateAgentsFromProp(selectedObject);
+      saveScenePlacedProps();
+      if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}「${selectedObject.userData?.propLabel || '人物模型'}」`, pendingGizmoBeforeSnap);
+    } else if (selPf) {
+      polyforkManager.save();
+      storyboardPanel?.refreshPolyforkPlacedList?.();
+      if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}「${selPf.userData?.polyforkLabel || selPf.userData?.polyforkTitle || '模型'}」`, pendingGizmoBeforeSnap);
+    } else if (!selectedObject && modelRoot) {
+      modelBounds.setFromObject(modelRoot);
+      rebuildSceneCollider();
+      refreshAgentWalkGrid();
+      if (pendingGizmoBeforeSnap) historyManager.record(`${modeLabel}主场景模型`, pendingGizmoBeforeSnap);
+    }
+    pendingGizmoBeforeSnap = null;
   }
 });
 transformControls.addEventListener('objectChange', () => {
+  const selPf = polyforkManager?.findPolyforkRoot?.(selectedObject);
+  const activeAxis = transformControls.axis;
   if (selectedObject?.userData?.isStandaloneProp) {
     if (state.transformMode === 'translate') {
-      snapPropToHorizonGround(selectedObject, { force: false, silent: true });
-      if (transformControls.axis !== 'Y') {
+      if (activeAxis !== 'Y' && activeAxis !== 'XY' && activeAxis !== 'YZ') {
+        snapPropToHorizonGround(selectedObject, { force: false, silent: true });
+      }
+      if (activeAxis !== 'Y') {
         resolvePropPlacementCollision(selectedObject);
       }
       separateAgentsFromProp(selectedObject);
     } else if (state.transformMode === 'scale') {
-      selectedObject.scale.x = Math.max(0.25, selectedObject.scale.x);
-      selectedObject.scale.y = Math.max(0.25, selectedObject.scale.y);
-      selectedObject.scale.z = Math.max(0.25, selectedObject.scale.z);
+      selectedObject.scale.x = Math.max(0.25, Number.isFinite(selectedObject.scale.x) ? selectedObject.scale.x : 0.25);
+      selectedObject.scale.y = Math.max(0.25, Number.isFinite(selectedObject.scale.y) ? selectedObject.scale.y : 0.25);
+      selectedObject.scale.z = Math.max(0.25, Number.isFinite(selectedObject.scale.z) ? selectedObject.scale.z : 0.25);
       resolvePropPlacementCollision(selectedObject);
       separateAgentsFromProp(selectedObject);
     }
+  } else if (selPf) {
+    if (state.transformMode === 'translate') {
+      // 仅在纯水平拖拽时贴合地面，避免拖拽 Y/XY/YZ 时被吸附锁死
+      if (activeAxis === 'X' || activeAxis === 'Z' || activeAxis === 'XZ') {
+        polyforkManager.snapToGround(selPf, { force: false, silent: true });
+      }
+    } else if (state.transformMode === 'scale') {
+      selPf.scale.x = Math.max(0.02, Number.isFinite(selPf.scale.x) ? selPf.scale.x : 0.02);
+      selPf.scale.y = Math.max(0.02, Number.isFinite(selPf.scale.y) ? selPf.scale.y : 0.02);
+      selPf.scale.z = Math.max(0.02, Number.isFinite(selPf.scale.z) ? selPf.scale.z : 0.02);
+    }
+    polyforkManager.syncAssetSkeletons?.(selPf);
+    storyboardPanel?.syncPolyforkTransformUI?.();
+  } else if (!selectedObject && modelRoot) {
+    modelBounds.setFromObject(modelRoot);
   }
-  if (modelRoot) modelBounds.setFromObject(modelRoot);
   updateBoxHelper();
   camPreviewGrid?.markDirty();
 });
@@ -5548,11 +6418,17 @@ canvas.addEventListener('wheel', (e) => {
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   interruptCameraTransitionByUser();
+  const gizmoBusy = Boolean(
+    isGizmoDragging
+    || jointGizmo?.isDragging()
+    || transformControls.dragging
+    || (transformHelper.visible && transformControls.axis !== null)
+  );
+  if (gizmoBusy) return;
   if (e.button === 0) {
     clickStart = { x: e.clientX, y: e.clientY, btn: e.button };
   }
   if (state.camMode !== 'fly') return;
-  if (isGizmoDragging || jointGizmo?.isDragging() || transformControls.dragging || transformControls.axis !== null) return;
   if (e.button !== 0 && e.button !== 2) return;
   dragging = true; dragButton = e.button;
   lastX = e.clientX; lastY = e.clientY;
@@ -5578,9 +6454,9 @@ canvas.addEventListener('pointerup', (e) => {
 
   if (
     start && start.btn === 0 && e.button === 0 &&
-    !isGizmoDragging && !jointGizmo?.isDragging() && !jointGizmo?.justFinishedDrag() && transformControls.axis === null &&
+    !isGizmoDragging && !transformControls.dragging && !jointGizmo?.isDragging() && !jointGizmo?.justFinishedDrag() && transformControls.axis === null &&
     Math.hypot(e.clientX - start.x, e.clientY - start.y) < 5 &&
-    (modelRoot || propSystem.root.children.length || agentSystem.root.children.length)
+    (modelRoot || propSystem.root.children.length || agentSystem.root.children.length || polyforkManager.root.children.length)
   ) {
     const rect = canvas.getBoundingClientRect();
     pickNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -5590,10 +6466,12 @@ canvas.addEventListener('pointerup', (e) => {
     if (modelRoot) pickTargets.push(modelRoot);
     if (propSystem.root.children.length) pickTargets.push(propSystem.root);
     if (agentSystem.root.children.length) pickTargets.push(agentSystem.root);
+    if (polyforkManager.root.children.length) pickTargets.push(polyforkManager.root);
     const hits = pickRay.intersectObjects(pickTargets, true).filter((h) => h.object.isMesh && isNodeVisible(h.object));
     if (hits.length) {
       const rawHit = hits[0].object;
       const propTarget = rawHit.userData?.standalonePropRoot || null;
+      const polyforkTarget = polyforkManager.findPolyforkRoot(rawHit);
       const agentTarget = rawHit.userData?.walkingAgentRoot || null;
       if (propTarget) {
         const wasSamePoseable = selectedObject === propTarget && isPoseablePropStyle(propTarget.userData?.propStyle);
@@ -5602,6 +6480,9 @@ canvas.addEventListener('pointerup', (e) => {
           storyboardPanel.selectPoseJoint(rawHit.userData.robotJointKey);
         }
         flash('已选中人物：' + (propTarget.userData?.propLabel || propTarget.name));
+      } else if (polyforkTarget) {
+        selectTarget(polyforkTarget);
+        flash('已选中模型：' + (polyforkTarget.userData?.polyforkLabel || polyforkTarget.userData?.polyforkTitle || polyforkTarget.name));
       } else if (agentTarget) {
         selectTarget(agentTarget);
         flash('已选中：' + (agentTarget.userData?.agentLabel || '走动人物'));
@@ -5622,7 +6503,44 @@ canvas.addEventListener('pointercancel', (e) => {
 });
 
 window.addEventListener('keydown', (e) => {
-  if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName)) return;
+  const activeEl = document.activeElement;
+  const isTextField = activeEl && (
+    activeEl.tagName === 'TEXTAREA'
+    || activeEl.tagName === 'SELECT'
+    || (activeEl.tagName === 'INPUT' && activeEl.type !== 'range')
+  );
+  // 撤销 / 重做 / 时间轴关键帧复制粘贴全选快捷键放在 modifier 早退之前
+  if (!isTextField && !e.altKey && (e.ctrlKey || e.metaKey)) {
+    const lk = e.key.toLowerCase();
+    if (lk === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+    if ((lk === 'z' && e.shiftKey) || (lk === 'y' && !e.shiftKey)) {
+      e.preventDefault();
+      performRedo();
+      return;
+    }
+    if (animationTimeline && !animationTimeline.isCollapsed?.()) {
+      if (lk === 'c' && !e.shiftKey && (animationTimeline.hasSelectedKeyframes?.() || animationTimeline.isInteractingOrFocused?.())) {
+        e.preventDefault();
+        animationTimeline.copySelectedKeyframes?.();
+        return;
+      }
+      if (lk === 'v' && !e.shiftKey && animationTimeline.hasClipboard?.()) {
+        e.preventDefault();
+        animationTimeline.pasteKeyframesAtCurrent?.();
+        return;
+      }
+      if (lk === 'a' && !e.shiftKey && (animationTimeline.hasSelectedKeyframes?.() || animationTimeline.isInteractingOrFocused?.())) {
+        e.preventDefault();
+        animationTimeline.selectAllKeyframes?.();
+        return;
+      }
+    }
+  }
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(activeEl?.tagName)) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'Escape') {
     if (storyboardPanel?.isExportOpen()) {
@@ -5645,8 +6563,10 @@ window.addEventListener('keydown', (e) => {
       e.preventDefault();
       return;
     }
-    if (!$('materialPopover')?.classList.contains('hidden')) {
-      toggleMaterialPopover(false);
+    if (!$('materialPopover')?.classList.contains('hidden')
+      || !$('historyPopover')?.classList.contains('hidden')
+      || !$('displayPopover')?.classList.contains('hidden')) {
+      closeTopbarPopovers();
       e.preventDefault();
       return;
     }
@@ -5667,6 +6587,11 @@ window.addEventListener('keydown', (e) => {
     }
   }
   const k = e.key.toLowerCase();
+  if (e.code === 'Space' && !e.repeat && animationTimeline) {
+    animationTimeline.togglePlay();
+    e.preventDefault();
+    return;
+  }
   keys.add(k);
   if (state.camMode === 'fly' && (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'q' || k === 'e')) {
     interruptCameraTransitionByUser();
@@ -5677,6 +6602,13 @@ window.addEventListener('keydown', (e) => {
     const next = !storyboardPanel.isCollapsed();
     storyboardPanel.setCollapsed(next);
     flash(next ? '已收起右侧面板 (Y)' : '已展开右侧面板 (Y)');
+    e.preventDefault();
+    return;
+  }
+  if ((k === 't' || e.code === 'KeyT') && !e.repeat && animationTimeline) {
+    const next = !animationTimeline.isCollapsed();
+    animationTimeline.setCollapsed(next);
+    flash(next ? '已收起动画时间轴 (T)' : '已展开动画时间轴 (T)');
     e.preventDefault();
     return;
   }
@@ -5735,22 +6667,38 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if ((e.key === 'Delete' || e.key === 'Backspace') && animationTimeline?.hasSelectedKeyframes?.() && animationTimeline?.isInteractingOrFocused?.()) {
+    animationTimeline.deleteSelectedKeyframes?.();
+    e.preventDefault();
+    return;
+  }
   if ((e.key === 'Delete' || e.key === 'Backspace') && selectedObject?.userData?.isStandaloneProp) {
     removePlacedProp(selectedObject);
     e.preventDefault();
     return;
   }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && polyforkManager.findPolyforkRoot(selectedObject)) {
+    polyforkManager.removeAsset(selectedObject);
+    e.preventDefault();
+    return;
+  }
 
-  // 与 Blender 界面一致的变换快捷键：W 选择 · G 移动 · R 旋转 · S 缩放
+  // 与 Blender 界面一致的变换快捷键：G 移动 · R 旋转 · （轨道模式下）W 选择 · S 缩放
+  // 穿透漫游模式下保留 W/S 给前后移动，避免移动视角时误切回选择隐藏操作手柄
   if (!e.repeat) {
     if (k === 'g') { setTransformMode('translate'); e.preventDefault(); return; }
     if (k === 'r') { setTransformMode('rotate'); e.preventDefault(); return; }
-    if (k === 'w' && (state.camMode === 'orbit' || !dragging)) { setTransformMode('select'); return; }
-    if (k === 's' && (state.camMode === 'orbit' || !dragging)) { setTransformMode('scale'); return; }
+    if (k === 'w' && state.camMode === 'orbit') { setTransformMode('select'); e.preventDefault(); return; }
+    if (k === 's' && state.camMode === 'orbit') { setTransformMode('scale'); e.preventDefault(); return; }
   }
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('blur', () => {
+  keys.clear();
+  dragging = false;
+  dragButton = -1;
+  clickStart = null;
+});
 
 const forward = new THREE.Vector3();
 const rightV = new THREE.Vector3();
@@ -5809,7 +6757,9 @@ function animate() {
 
   const isTransitioning = updateCameraTransition(dt);
   const isStoryboardMoving = !isTransitioning && updateStoryboardMove(dt);
-  if (!isTransitioning && !isStoryboardMoving) {
+  const tlState = animationTimeline ? animationTimeline.update(dt) : { drivingCamera: false };
+  const isTimelineDrivingCam = Boolean(tlState?.drivingCamera);
+  if (!isTransitioning && !isStoryboardMoving && !isTimelineDrivingCam) {
     if (state.camMode === 'orbit') {
       orbit.autoRotate = state.autoOrbit && !isGizmoDragging;
       orbit.update(dt);
@@ -5848,6 +6798,7 @@ function animate() {
     $('roPos').textContent = `x ${p.x.toFixed(2)} · y ${p.y.toFixed(2)} · z ${p.z.toFixed(2)}`;
     if (typeof syncCamExtraUI === 'function') syncCamExtraUI();
     storyboardPanel?.refreshContextStrip();
+    animationTimeline?.refreshStoryboardShots?.();
   }
 }
 
@@ -6213,6 +7164,7 @@ function populateModels() {
   } else {
     setLoading(false);
     loadScenePlacedProps('default');
+    polyforkManager.load('default');
     flash('src/models 下没有 GLB');
   }
 }
@@ -6886,7 +7838,7 @@ function syncGridUI(v) {
   state.showGrid = Boolean(v);
   updateGridHelper();
   if ($('chkGrid')) $('chkGrid').checked = state.showGrid;
-  $('btnToggleGrid')?.classList.toggle('on', state.showGrid);
+  syncDisplayMenuBadge();
   camPreviewGrid?.markDirty();
 }
 bindCheck('chkGrid', 'showGrid', (v) => syncGridUI(v));
@@ -6915,31 +7867,54 @@ document.querySelectorAll('#segTransformMode button').forEach((btn) => {
   btn.addEventListener('click', () => setTransformMode(btn.dataset.tmode));
 });
 $('btnTransformSpace')?.addEventListener('click', toggleTransformSpace);
-$('btnToggleGrid')?.addEventListener('click', () => syncGridUI(!state.showGrid));
-$('btnToggleAxes')?.addEventListener('click', () => {
+$('btnHistoryMenu')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleHistoryPopover();
+});
+$('btnDisplayMenu')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleDisplayPopover();
+});
+$('btnUndo')?.addEventListener('click', () => {
+  performUndo();
+  toggleHistoryPopover(false);
+});
+$('btnRedo')?.addEventListener('click', () => {
+  performRedo();
+  toggleHistoryPopover(false);
+});
+$('btnToggleGrid')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  syncGridUI(!state.showGrid);
+});
+$('btnToggleAxes')?.addEventListener('click', (e) => {
+  e.stopPropagation();
   state.showAxes = !state.showAxes;
-  $('btnToggleAxes').classList.toggle('on', state.showAxes);
+  syncDisplayMenuBadge();
   updateAxesHelper();
   camPreviewGrid?.markDirty();
 });
-$('btnToggleBbox')?.addEventListener('click', () => {
+$('btnToggleBbox')?.addEventListener('click', (e) => {
+  e.stopPropagation();
   state.showBbox = !state.showBbox;
-  $('btnToggleBbox').classList.toggle('on', state.showBbox);
+  syncDisplayMenuBadge();
   updateBoxHelper();
   if (state.showBbox && computeWholeSceneBounds().isEmpty()) {
     flash('已开启包围盒，载入 GLB 模型后将自动显示全场景包围盒');
   }
   camPreviewGrid?.markDirty();
 });
-$('btnToggleSkeleton')?.addEventListener('click', () => {
+$('btnToggleSkeleton')?.addEventListener('click', (e) => {
+  e.stopPropagation();
   state.showSkeleton = !state.showSkeleton;
-  $('btnToggleSkeleton').classList.toggle('on', state.showSkeleton);
+  syncDisplayMenuBadge();
   const count = updateSkeletonHelper();
   if (state.showSkeleton && modelRoot && count === 0) flash('当前模型不包含骨骼');
 });
-$('btnToggleWireframe')?.addEventListener('click', () => {
+$('btnToggleWireframe')?.addEventListener('click', (e) => {
+  e.stopPropagation();
   state.showWireframe = !state.showWireframe;
-  $('btnToggleWireframe').classList.toggle('on', state.showWireframe);
+  syncDisplayMenuBadge();
   applyWireframe();
 });
 $('btnToggleMaterial')?.addEventListener('click', (e) => {
@@ -6954,15 +7929,34 @@ document.querySelectorAll('#materialPopover .mat-mode-btn').forEach((btn) => {
     applyMaterialViewMode(targetMode, { reshuffleId: reshuffle });
   });
 });
+$('materialPopover')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+});
+$('chkMatScopeScene')?.addEventListener('change', (e) => {
+  state.matScopeScene = Boolean(e.target.checked);
+  applyMaterialViewMode(state.matViewMode, { silent: false });
+});
+$('chkMatScopeCharacter')?.addEventListener('change', (e) => {
+  state.matScopeCharacter = Boolean(e.target.checked);
+  applyMaterialViewMode(state.matViewMode, { silent: false });
+});
 document.addEventListener('click', (e) => {
-  const trigger = $('btnToggleMaterial');
-  const pop = $('materialPopover');
-  if (pop && !pop.classList.contains('hidden') && !pop.contains(e.target) && !trigger?.contains(e.target)) {
-    toggleMaterialPopover(false);
+  const menuPairs = [
+    ['materialPopover', 'btnToggleMaterial', toggleMaterialPopover],
+    ['historyPopover', 'btnHistoryMenu', toggleHistoryPopover],
+    ['displayPopover', 'btnDisplayMenu', toggleDisplayPopover],
+  ];
+  for (const [popId, trigId, toggler] of menuPairs) {
+    const pop = $(popId);
+    const trigger = $(trigId);
+    if (pop && !pop.classList.contains('hidden') && !pop.contains(e.target) && !trigger?.contains(e.target)) {
+      toggler(false);
+    }
   }
 });
-window.addEventListener('resize', positionMaterialPopover);
-document.querySelector('.topbar-center')?.addEventListener('scroll', positionMaterialPopover);
+window.addEventListener('resize', positionAllTopbarPopovers);
+document.querySelector('.topbar-center')?.addEventListener('scroll', positionAllTopbarPopovers);
+syncDisplayMenuBadge();
 $('btnToggleAutoOrbit')?.addEventListener('click', () => setAutoOrbit(!state.autoOrbit));
 $('btnCleanPreview')?.addEventListener('click', () => setCleanPreview(!state.cleanPreview));
 $('btnExitCleanPreview')?.addEventListener('click', () => setCleanPreview(false));
@@ -7212,6 +8206,7 @@ function applyUrlOverrides() {
   const styleQ = Q.get('agentStyle');
   if (styleQ && ['default', 'mannequin', 'robot', 'doll'].includes(styleQ)) {
     state.agentStyle = styleQ;
+    agentPrefs.style = styleQ;
     if ($('agentStyle')) $('agentStyle').value = styleQ;
   }
   if (Q.get('orbit') === '1' || Q.get('autoOrbit') === '1') {
@@ -7249,17 +8244,52 @@ function applyUrlOverrides() {
     applyClip();
   });
   $('clipHeight')?.addEventListener('input', updateClipPlane);
-  $('agentN').addEventListener('input', (e) => buildAgents(+e.target.value));
+  syncAgentPrefsUI();
+  $('agentN').addEventListener('input', (e) => {
+    const val = Math.max(0, Math.min(24, +e.target.value || 0));
+    if ($('agentNOut')) $('agentNOut').textContent = val;
+    if ($('agentCount')) $('agentCount').textContent = val;
+    syncAgentPrefsUI(val);
+    if (agentSliderDebounceTimer) clearTimeout(agentSliderDebounceTimer);
+    agentSliderDebounceTimer = setTimeout(() => {
+      agentSliderDebounceTimer = null;
+      buildAgents(val);
+      camPreviewGrid?.markDirty();
+    }, 80);
+  });
+  $('agentN').addEventListener('change', (e) => {
+    if (agentSliderDebounceTimer) {
+      clearTimeout(agentSliderDebounceTimer);
+      agentSliderDebounceTimer = null;
+    }
+    buildAgents(+e.target.value);
+    camPreviewGrid?.markDirty();
+  });
   $('chkAgents')?.addEventListener('change', (e) => {
-    buildAgents(e.target.checked ? (lastAgentCount || +$('agentN').value || 6) : 0);
+    const targetCount = e.target.checked ? (lastAgentCount || +$('agentN').value || 6) : 0;
+    buildAgents(targetCount);
+    camPreviewGrid?.markDirty();
   });
   $('agentStyle')?.addEventListener('change', (e) => {
-    state.agentStyle = e.target.value;
-    if (!$('chkAgents') || $('chkAgents').checked) {
-      const count = $('agentN') ? +$('agentN').value : lastAgentCount;
-      buildAgents(count);
-    }
-    camPreviewGrid?.markDirty();
+    commitAgentPrefs({ ...agentPrefs, style: e.target.value });
+  });
+  $('agentRandomPreset')?.addEventListener('change', (e) => {
+    const val = e.target.value;
+    if (val === 'custom') return;
+    commitAgentPrefs(applyAgentPreset(val, agentPrefs));
+  });
+  $('agentGroupMode')?.addEventListener('change', (e) => {
+    commitAgentPrefs({ ...agentPrefs, groupMode: e.target.value });
+  });
+  [
+    ['chkAgentRandHeight', 'randHeight'],
+    ['chkAgentRandBuild', 'randBuild'],
+    ['chkAgentRandGender', 'randGender'],
+    ['chkAgentRandAge', 'randAge'],
+  ].forEach(([id, key]) => {
+    $(id)?.addEventListener('change', (e) => {
+      commitAgentPrefs({ ...agentPrefs, [key]: Boolean(e.target.checked) });
+    });
   });
   $('btnRerollAgents')?.addEventListener('click', () => {
     const count = $('agentN') ? +$('agentN').value : lastAgentCount;
@@ -7479,7 +8509,15 @@ function applyUrlOverrides() {
       autoOrbit: state.autoOrbit,
       ...getCurrentPerspectiveSnapshot(),
       propCount: propSystem.items.length,
+      placedProps: propSystem.items.map((p) => ({
+        name: p.name,
+        label: p.userData?.propLabel || p.name,
+        style: p.userData?.propStyle || 'mannequin',
+        colorHex: p.userData?.propColorHex || '#ff8326',
+        userData: p.userData,
+      })),
       nextAutoPropColor: pickNextAutoPropColor({ commit: false }),
+      selectedPropName: selectedObject?.userData?.isStandaloneProp ? (selectedObject.name || '') : '',
       selectedPropLabel: selectedObject?.userData?.isStandaloneProp
         ? (selectedObject.userData.propLabel || selectedObject.name)
         : '',
@@ -7521,12 +8559,26 @@ function applyUrlOverrides() {
         removePlacedProp(selectedObject);
       }
     },
+    onSelectPlacedProp: (propName) => {
+      if (!propName) return;
+      const target = propSystem.items.find((p) => p.name === propName);
+      if (target) {
+        interruptCameraTransitionByUser();
+        selectTarget(target);
+        if (state.transformMode === 'select') {
+          setTransformMode('translate');
+        }
+        focusSelectedObject();
+      }
+    },
     onSnapSelectedPropToGround: () => {
       if (selectedObject?.userData?.isStandaloneProp) {
+        const beforeSnap = historyManager?.capture?.() || null;
         snapPropToHorizonGround(selectedObject, { force: true });
         updateBoxHelper();
         camPreviewGrid?.markDirty();
         saveScenePlacedProps();
+        if (beforeSnap) historyManager.record(`落地「${selectedObject.userData?.propLabel || '人物模型'}」`, beforeSnap);
       }
     },
     onApplyRobotPosePreset: (presetKey) => {
@@ -7535,7 +8587,9 @@ function applyUrlOverrides() {
         const presets = style === 'doll' ? DOLL_POSE_PRESETS : ROBOT_POSE_PRESETS;
         const preset = presets.find((p) => p.key === presetKey);
         if (preset) {
+          const beforeSnap = historyManager?.capture?.() || null;
           applyRobotJointPose(selectedObject, preset.pose);
+          if (beforeSnap) historyManager.record(`应用姿势「${preset.label}」`, beforeSnap);
           flash(`已应用人物造型：${preset.label}`);
         }
       }
@@ -7547,7 +8601,9 @@ function applyUrlOverrides() {
     },
     onResetRobotPose: () => {
       if (selectedObject?.userData?.isStandaloneProp && isPoseablePropStyle(selectedObject.userData?.propStyle)) {
+        const beforeSnap = historyManager?.capture?.() || null;
         applyRobotJointPose(selectedObject, {});
+        if (beforeSnap) historyManager.record('重置模型关节姿势', beforeSnap);
         flash('已重置模型关节姿势');
       }
     },
@@ -7556,6 +8612,7 @@ function applyUrlOverrides() {
     },
     onSetTransformMode: (mode) => setTransformMode(mode),
     onChangeShotSize: (shot, { onUpdated } = {}) => {
+      if (shot?.id) animationTimeline?.syncActiveShotHighlight?.(shot.id);
       cancelCameraTransition();
       cancelStoryboardMove();
       if (state.autoOrbit) setAutoOrbit(false, { silent: true });
@@ -7634,6 +8691,7 @@ function applyUrlOverrides() {
       );
     },
     onChangeShotMove: (shot) => {
+      if (shot?.id) animationTimeline?.syncActiveShotHighlight?.(shot.id);
       cancelCameraTransition();
       cancelStoryboardMove();
       if (state.autoOrbit) setAutoOrbit(false, { silent: true });
@@ -7808,8 +8866,185 @@ function applyUrlOverrides() {
       cancelStoryboardMove();
       if (state.autoOrbit) setAutoOrbit(false, { silent: true });
     },
+    onPolyforkPreviewDrag: (asset, clientX, clientY) => polyforkManager.previewDrag(asset, clientX, clientY),
+    onPolyforkDropAsset: (asset, clientX, clientY) => polyforkManager.dropAsset(asset, clientX, clientY),
+    onPolyforkCancelDrag: () => polyforkManager.clearDragPreview(),
+    getPolyforkPlacedAssets: () => polyforkManager.getPlacedSummary(),
+    onPolyforkSelectPlaced: (group) => {
+      if (!group) return;
+      selectTarget(group);
+      if (state.transformMode === 'select') {
+        setTransformMode('translate');
+      }
+      flash('已选中模型：' + (group.userData?.polyforkLabel || group.userData?.polyforkTitle || group.name));
+    },
+    onPolyforkAdaptPlaced: (group) => polyforkManager.adaptToScene(group),
+    onPolyforkSnapPlaced: (group) => {
+      const beforeSnap = historyManager?.capture?.() || null;
+      if (polyforkManager.snapToGround(group, { force: true })) {
+        updateBoxHelper();
+        camPreviewGrid?.markDirty();
+        polyforkManager.save();
+        storyboardPanel?.refreshPolyforkPlacedList?.();
+        if (beforeSnap) historyManager.record(`落地「${group.userData?.polyforkTitle || '模型'}」`, beforeSnap);
+      }
+    },
+    onPolyforkRemovePlaced: (group) => polyforkManager.removeAsset(group),
+    onPolyforkClearPlaced: () => polyforkManager.clearAll(),
+    onPolyforkResetTransform: (group) => polyforkManager.resetAssetTransform(group),
+    onPolyforkChangeTransform: (group, partial) => {
+      polyforkManager.setAssetTransform(group, partial, { save: false, silent: true });
+    },
+    onPolyforkTransformStart: (group) => {
+      pendingPfSliderBeforeSnap = historyManager?.capture?.() || null;
+      pendingPfSliderLabel = `调整「${group?.userData?.polyforkLabel || group?.userData?.polyforkTitle || '模型'}」参数`;
+    },
+    onPolyforkTransformCommit: () => {
+      polyforkManager.save();
+      if (pendingPfSliderBeforeSnap) {
+        historyManager.record(pendingPfSliderLabel || '调整模型参数', pendingPfSliderBeforeSnap);
+        pendingPfSliderBeforeSnap = null;
+        pendingPfSliderLabel = '';
+      }
+    },
+    getTransformMode: () => state.transformMode,
+    onRequestPreviewToggle: () => {
+      animationTimeline?.toggleSequencePreview?.();
+    },
+    onShotsMutated: () => {
+      animationTimeline?.refreshStoryboardShots?.({ force: true });
+    },
+    onShotSelected: (shotId) => {
+      animationTimeline?.syncActiveShotHighlight?.(shotId);
+    },
+    onExportAnimationMp4: exportTimelineAnimationVideo,
     onToast: flash,
   });
+  storyboardPanel.refreshPolyforkPlacedList?.();
+
+  animationTimeline = createAnimationTimeline({
+    THREE,
+    container: document.getElementById('app') || document.body,
+    getCameraPose: () => ({
+      pos: [camera.position.x, camera.position.y, camera.position.z],
+      target: [orbit.target.x, orbit.target.y, orbit.target.z],
+      fov: camera.fov,
+      roll: state.camRoll,
+    }),
+    applyCameraPose: (pose) => {
+      if (!pose) return;
+      if (Array.isArray(pose.pos)) {
+        camera.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
+      }
+      if (Array.isArray(pose.target)) {
+        orbit.target.set(pose.target[0], pose.target[1], pose.target[2]);
+      }
+      if (Number.isFinite(pose.fov) && Math.abs(camera.fov - pose.fov) > 0.02) {
+        camera.fov = THREE.MathUtils.clamp(pose.fov, 8, 150);
+        camera.updateProjectionMatrix();
+      }
+      state.camRoll = normalizeRollDeg(Number(pose.roll) || 0);
+      camera.up.copy(_worldUp);
+      camera.lookAt(orbit.target);
+      if (Math.abs(state.camRoll) > 1e-4) {
+        _rollQ.setFromAxisAngle(_rollAxisZ, THREE.MathUtils.degToRad(state.camRoll));
+        camera.quaternion.multiply(_rollQ);
+      }
+      syncFlyFromCamera();
+      syncCamRollUI();
+    },
+    getActiveTarget: () => {
+      if (selectedObject) {
+        return {
+          object: selectedObject,
+          source: 'selected',
+          label: getDirectorTargetLabel(selectedObject) || selectedObject.name || '未命名',
+        };
+      }
+      const locked = camPreviewGrid?.getLockedTarget?.();
+      if (locked) {
+        return {
+          object: locked,
+          source: 'locked',
+          label: getDirectorTargetLabel(locked) || locked.name || '锁定目标',
+        };
+      }
+      return null;
+    },
+    getTargetLabel: (obj) => getDirectorTargetLabel(obj) || obj?.name || '未命名',
+    getTargetBoundsInfo: (obj) => {
+      const box = new THREE.Box3();
+      if (obj) {
+        obj.updateMatrixWorld(true);
+        box.setFromObject(obj);
+      } else if (modelBounds && !modelBounds.isEmpty()) {
+        box.copy(modelBounds);
+      }
+      if (box.isEmpty()) return null;
+      const center = new THREE.Vector3();
+      const sphere = new THREE.Sphere();
+      box.getCenter(center);
+      box.getBoundingSphere(sphere);
+      return {
+        center: [center.x, center.y, center.z],
+        radius: Math.max(0.3, sphere.radius),
+      };
+    },
+    getStoryboardShots: () => storyboardPanel?.shots || [],
+    getActiveStoryboardShot: () => storyboardPanel?.getActiveShot?.() || null,
+    getPolyforkRoots: () => polyforkManager?.items || [],
+    onTargetTransformApplied: (obj, { isSkeletal = false } = {}) => {
+      if (!obj) return;
+      if (obj.userData?.isPolyforkAsset) {
+        polyforkManager?.syncAssetSkeletons?.(obj);
+        if (!isSkeletal && obj === selectedObject) {
+          storyboardPanel?.syncPolyforkTransformUI?.();
+        }
+      }
+      if (!isSkeletal && obj === selectedObject) {
+        updateBoxHelper();
+      }
+      camPreviewGrid?.markDirty();
+    },
+    onActiveShotChanged: (shot) => {
+      if (!shot) return;
+      storyboardPanel?.highlightShotFromTimeline?.(shot.id);
+      if (shot.sceneState) {
+        const syncChk = document.getElementById('sbSyncLayers');
+        restoreSceneStateSnapshot(shot.sceneState, {
+          includeLayers: !syncChk || syncChk.checked,
+          includeProps: false,
+        });
+      }
+    },
+    onSelectStoryboardShot: (shotId) => {
+      storyboardPanel?.highlightShotFromTimeline?.(shotId);
+    },
+    onPlaybackStateChange: (playing) => {
+      storyboardPanel?.syncExternalPlaybackState?.(playing);
+    },
+    onReorderStoryboardShot: (shotId, rawToIdx) => {
+      storyboardPanel?.reorderShotById?.(shotId, rawToIdx);
+    },
+    onApplyShotSizeToShot: (shotId, shotSize) => {
+      storyboardPanel?.setShotSize?.(shotId, shotSize, { applyCamera: false });
+    },
+    onApplyCameraMoveToShot: (shotId, moveName) => {
+      storyboardPanel?.setShotCameraMove?.(shotId, moveName, { preview: false });
+    },
+    onSetShotDuration: (shotId, secVal) => {
+      storyboardPanel?.setShotDuration?.(shotId, secVal);
+    },
+    onBeforePlay: () => {
+      cancelCameraTransition();
+      cancelStoryboardMove();
+      if (state.autoOrbit) setAutoOrbit(false, { silent: true });
+    },
+    onToast: flash,
+  });
+  if (modelRoot) {
+    animationTimeline.setModelScene(modelRoot, modelAnimations, currentName || 'default');
+  }
 
   if (!MODEL_LIST.length && !Q.get('model')) {
     camera.lookAt(0, 0, 0);
@@ -7862,7 +9097,7 @@ function applyUrlOverrides() {
     get modelList() { return MODEL_LIST; },
     applyCamera, frameModel, setCamMode, setAutoOrbit, startCameraTransition, cancelCameraTransition, setTransformMode, toggleTransformSpace, setCleanPreview, selectTarget, syncMaterialInspector, applyMaterialViewMode, downloadShot, openMultiViewShotPreview, downloadMultiViewShot, resolveMultiShotSlots, triggerShot, loadLocalFile,
     setFocal, setSensorFrame, setCameraRoll, normalizeRollDeg, extractRollDegFromQuaternion, SENSOR_FRAMES, readSavedFocalSettings, focalToFov, fovToFocal, dollyBy,
-    buildAgents, agentSystem, propSystem, dropPropAt, removePlacedProp, clearPlacedProps, camPreviewGrid, storyboardPanel, jointGizmo, selectionOutline,
+    buildAgents, agentSystem, propSystem, polyforkManager, historyManager, animationTimeline, dropPropAt, removePlacedProp, clearPlacedProps, camPreviewGrid, storyboardPanel, jointGizmo, selectionOutline,
     layerSystem, buildLayers, setLayerPreset, hideNodesByNames, applyClip, syncGroupCheckbox,
     gridGroup, updateGridHelper, syncGridUI, updateBoxHelper, computeWholeSceneBounds, POST_PRESETS, applyPostPreset,
   };
