@@ -19,6 +19,8 @@ import { ENV_PRESETS, buildGradientEnv } from './envPresets.js';
 import { kelvinToColor, sunDirection } from './lightUtils.js';
 import { mountQingIcons, qingIconSvg, setQingIcon } from './qingicon.js';
 import { createCameraPreviewGrid } from './camPreviewGrid.js';
+import { createModelSettingsModal } from './modelSettingsModal.js';
+import { createLeftPanelNav } from './leftPanelNav.js';
 import { createStoryboardPanel, PROP_COLOR_PALETTE, ROBOT_POSE_PRESETS, ROBOT_JOINT_DEFS } from './storyboardPanel.js';
 import { createPolyforkSceneManager } from './polyforkScene.js';
 import { createHistoryManager } from './historyManager.js';
@@ -7125,6 +7127,11 @@ canvas.addEventListener('pointercancel', (e) => {
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && modelSettingsModal?.isOpen?.()) {
+    modelSettingsModal.close();
+    e.preventDefault();
+    return;
+  }
   const activeEl = document.activeElement;
   const isTextField = activeEl && (
     activeEl.tagName === 'TEXTAREA'
@@ -8818,6 +8825,11 @@ function focusSelectedObject() {
 $('btnTogglePanel').addEventListener('click', () => toggleLeftPanel());
 $('btnHelp').addEventListener('click', () => $('helpOverlay').classList.remove('hidden'));
 $('btnCloseHelp').addEventListener('click', () => $('helpOverlay').classList.add('hidden'));
+const leftPanelNav = createLeftPanelNav();
+const modelSettingsModal = createModelSettingsModal({
+  triggerBtn: $('btnModelSettings'),
+  onToast: (msg) => flash(msg),
+});
 
 /* 窗口尺寸：固定尺寸模式不跟随窗口（保证截图分辨率稳定） */
 if (!FIXED_W || !FIXED_H) {
@@ -9806,5 +9818,59 @@ function applyUrlOverrides() {
     buildAgents, agentSystem, propSystem, polyforkManager, historyManager, animationTimeline, dropPropAt, removePlacedProp, clearPlacedProps, camPreviewGrid, storyboardPanel, jointGizmo, selectionOutline,
     layerSystem, buildLayers, setLayerPreset, hideNodesByNames, applyClip, syncGroupCheckbox,
     gridGroup, updateGridHelper, syncGridUI, updateBoxHelper, computeWholeSceneBounds, POST_PRESETS, applyPostPreset,
+    getSelectedObject: () => selectedObject,
+    isPoseablePropStyle,
+    setPropGaitConfig,
+    bakePropGaitPose: (prop) => {
+      const target = prop || selectedObject;
+      if (!target?.userData?.isStandaloneProp || !isPoseablePropStyle(target.userData?.propStyle)) return false;
+      const beforeSnap = historyManager?.capture?.() || null;
+      const baked = roundGaitPoseForStatic(target.userData._lastGaitPose || target.userData.jointPose);
+      target.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+      target.userData._lastGaitPose = null;
+      applyRobotJointPose(target, baked);
+      if (beforeSnap) historyManager.record('定格步态为静态姿态', beforeSnap);
+      storyboardPanel?.refreshContextStrip?.();
+      return true;
+    },
+    applyPropPosePreset: (prop, presetKey, { reset = false, joints = null } = {}) => {
+      const target = prop || selectedObject;
+      if (!target?.userData?.isStandaloneProp || !isPoseablePropStyle(target.userData?.propStyle)) return false;
+      const style = target.userData.propStyle;
+      const presets = style === 'doll' ? DOLL_POSE_PRESETS : ROBOT_POSE_PRESETS;
+      const basePose = reset
+        ? {}
+        : (presetKey
+          ? (presets.find((p) => p.key === presetKey || p.label === presetKey)?.pose || null)
+          : (target.userData.jointPose || {}));
+      if (presetKey && !basePose && !reset) return false;
+      const merged = cloneJointPoseMap(basePose || {});
+      if (joints && typeof joints === 'object') {
+        const defs = style === 'doll' ? DOLL_JOINT_DEFS : ROBOT_JOINT_DEFS;
+        const defMap = Object.fromEntries(defs.map((d) => [d.key, d]));
+        for (const [jKey, axesVal] of Object.entries(joints)) {
+          const def = defMap[jKey];
+          if (!def || !axesVal || typeof axesVal !== 'object') continue;
+          const entry = { ...(merged[jKey] || {}) };
+          for (const axisSpec of def.axes) {
+            if (Number.isFinite(Number(axesVal[axisSpec.axis]))) {
+              const clamped = Math.max(axisSpec.min, Math.min(axisSpec.max, Math.round(Number(axesVal[axisSpec.axis]))));
+              entry[axisSpec.axis] = clamped;
+            }
+          }
+          if (Object.keys(entry).length) merged[jKey] = entry;
+        }
+      }
+      const beforeSnap = historyManager?.capture?.() || null;
+      target.userData.gait = { ...DEFAULT_GAIT_CONFIG };
+      target.userData._lastGaitPose = null;
+      applyRobotJointPose(target, merged);
+      if (beforeSnap) {
+        const label = reset ? '重置姿势' : (presetKey ? (presets.find((p) => p.key === presetKey || p.label === presetKey)?.label || presetKey) : '微调关节姿势');
+        historyManager.record(`AI 调整姿势「${label}」`, beforeSnap);
+      }
+      storyboardPanel?.refreshContextStrip?.();
+      return true;
+    },
   };
 })();

@@ -218,22 +218,6 @@ export function createAnimationTimeline({
   root.className = 'anim-timeline';
   root.setAttribute('aria-label', '动画时间轴');
   root.innerHTML = `
-    <div class="tl-shortcut-bar" id="tlShortcutBar" aria-hidden="true">
-      <span class="tl-sc-item"><kbd>Space</kbd><span>播放 / 暂停</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>框选 / Shift</kbd><span>多选关键帧</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>Ctrl+C / V</kbd><span>复制粘贴</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>Alt+拖动</kbd><span>取消吸附</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>双击目标轨</kbd><span>加帧 / 双击帧删</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>拖动分镜</kbd><span>调序</span></span>
-      <span class="tl-sc-sep"></span>
-      <span class="tl-sc-item"><kbd>滚轮</kbd><span>缩放时间线</span></span>
-    </div>
-
     <div class="tl-shot-kf-bar" id="tlShotKfBar" aria-label="镜头关键帧标记与快速跳转">
       <div class="tl-shot-kf-nav">
         <button type="button" class="tl-kf-jump-btn" id="tlPrevShotKfBtn" title="跳转到上一镜关键帧" disabled>
@@ -503,12 +487,14 @@ export function createAnimationTimeline({
 
   /* ---------- 2. 辅助方法 ---------- */
   function syncCollapsedLayout() {
+    const hasInspector = Boolean(elInspector && !elInspector.classList.contains('hidden'));
+    root.classList.toggle('has-inspector', hasInspector);
     root.classList.toggle('is-collapsed', collapsed);
     document.body.classList.toggle('timeline-collapsed', collapsed);
     document.body.classList.toggle('timeline-open', !collapsed);
     elCollapseBtn.innerHTML = collapsed ? SVG_ICON.chevUp : SVG_ICON.chevDown;
     elCollapseBtn.setAttribute('aria-expanded', String(!collapsed));
-    const h = collapsed ? 40 : 218;
+    const h = collapsed ? 40 : (hasInspector ? 218 : 186);
     document.documentElement.style.setProperty('--timeline-h', `${h}px`);
     renderCollapsedShotChip();
   }
@@ -1242,9 +1228,13 @@ export function createAnimationTimeline({
     const hasClip = keyframeClipboard.length > 0;
     if (!records.length && !hasClip) {
       elInspector.classList.add('hidden');
+      root.classList.remove('has-inspector');
+      if (!collapsed) document.documentElement.style.setProperty('--timeline-h', '186px');
       return;
     }
     elInspector.classList.remove('hidden');
+    root.classList.add('has-inspector');
+    if (!collapsed) document.documentElement.style.setProperty('--timeline-h', '218px');
     elInspPasteBtn.classList.toggle('hidden', !hasClip);
     if (hasClip) {
       elInspPasteBtn.title = `粘贴已复制的 ${keyframeClipboard.length} 个关键帧到当前时间点 (Ctrl+V)`;

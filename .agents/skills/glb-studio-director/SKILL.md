@@ -1,8 +1,8 @@
 ---
 name: glb-studio-director
 description: >
-  GLB Studio 场景导演与操作技能：完整描述左侧属性面板、右侧分镜层与底部动画时间轴的功能与参数，
-  指导 AI 通过结构化 `glb-action` 指令块在 3D 场景中构建分镜、切换景别与运镜、编排动画时间轴及调整环境光影。
+  GLB Studio 场景导演与操作技能：完整描述左侧属性面板、右侧分镜层、单人模型步态骨骼循环与底部动画时间轴的功能与参数，
+  指导 AI 通过结构化 `glb-action` 指令块在 3D 场景中构建分镜、切换景别与运镜、调度人物姿势与步态循环、编排动画时间轴及调整环境光影。
 ---
 
 # GLB Studio 场景导演与功能操作指南
@@ -42,7 +42,7 @@ description: >
   - 记下当前分镜、预演播放、定位同步图层与剖切
   - 双栏分镜卡片（景别、运镜、时长、标题、内容说明 `notes`、拖拽排序、分页每页 4 镜）
   - 导出模式：导出分镜图 / 导出故事版 / 导出动画序列 MP4
-- **单人模型标签页**：拖入或点击摆放可调姿势人物（4 种样式、高矮胖瘦性别、自动/指定配色、关节姿势预设与 3D 旋转环）。
+- **单人模型标签页**：拖入或点击摆放可调姿势人物（4 种样式、高矮胖瘦性别、自动/指定配色、12 套关节姿势预设与 3D 旋转环）；其中 `doll`（多关节白模）与 `robot`（关节机器人）支持四肢关节级**步态骨骼循环**（6 种步态模式、速度/幅度/相位偏移、时间轴同步、暂停/继续与定格为静态姿态）。
 - **在线模型标签页**：Polyfork 免费资产检索、分类筛选、拖入场景、智能比例适配与落地。
 
 ### 4. 底部动画时间轴（`#animationTimeline`，快捷键 `T`）
@@ -83,6 +83,51 @@ description: >
 
 ### 3. 景别文本值（`shotSize`）
 `远景`、`全景`、`中景`、`近景`、`特写`、`大特写`、`俯拍`、`顶拍`、`侧拍`、`反打`、`正面`、`过肩`、`低角度`、`鸟瞰`、`侧俯45°`、`平视`、`荷兰角`
+
+### 4. 单人模型步态骨骼循环（仅适用于 `doll` 与 `robot` 样式）
+系统内置无 DOM 依赖的纯数学步态引擎（`src/gaitCycle.js`），可自动生成交替抬腿、双峰屈膝、踝部着地/蹬离、对侧摆臂与腰胸反扭循环：
+- **`mode` 枚举**：
+  - `off`：静止（恢复当前静态关节姿态）
+  - `walk`：行走（基准 `0.92 Hz`，自然双峰屈膝与对侧摆臂）
+  - `stroll`：漫步（基准 `0.62 Hz`，步幅与摆臂更轻柔）
+  - `run`：奔跑（基准 `1.55 Hz`，明显前倾、折叠小腿与积极蹬地）
+  - `march`：踏步（基准 `1.05 Hz`，高抬腿正步循环）
+  - `idle_breath`：呼吸（基准 `0.28 Hz`，原地轻微呼吸起伏与重心微摆）
+- **控制参数**：
+  - `speed`：速度倍率 `0.3–2.4`（默认 `1.0`）
+  - `amplitude`：动作幅度 `0.3–1.5`（默认 `1.0`）
+  - `phaseOffset`：相位偏移 `0–1`（对应 `0%–100%`，用于错开多人步伐或停在迈步瞬间）
+  - `syncTimeline`：`true` 时严格跟随底部动画时间轴时间确定性采样（适合分镜预演与导出序列帧）；`false` 时实时循环播放
+  - `isPlaying`：`true` 播放 / `false` 暂停（保留 `pausedPhase`）
+  - `bake`：`true` 时将当前瞬时步态四舍五入定格为可继续微调的静态关节姿态并关闭循环
+
+### 5. 单人模型静态姿势预设与关节角度规范
+`doll` 与 `robot` 共享 12 套静态姿势预设（`preset`）：
+`stand`（站立）、`walk`（行走）、`run`（奔跑）、`think`（思考）、`sit`（坐姿）、`crouch`（蹲姿）、`wave`（挥手）、`akimbo`（叉腰）、`point`（指引）、`crossed`（抱臂）、`salute`（敬礼）、`graceful`（律动）
+
+**关节键名与轴向范围（单位：度）**：
+- `robot`（9 关节）：
+  - `head`: `y[-75,75]`, `x[-35,45]`
+  - `rightShoulder` / `leftShoulder`: `x[-70,165]`, `z[-15,145]`
+  - `rightElbow` / `leftElbow`: `x[0,145]`
+  - `rightHip` / `leftHip`: `x[-55,115]`, `z[-15,50]`
+  - `rightKnee` / `leftKnee`: `x[0,140]`
+- `doll`（15 关节，在以上基础上额外支持脊柱、手腕与脚踝）：
+  - `head`: `y[-75,75]`, `x[-40,45]`, `z[-35,35]`
+  - `chest`: `x[-35,35]`, `y[-45,45]`, `z[-30,30]`
+  - `waist`: `x[-40,30]`, `y[-45,45]`, `z[-32,32]`
+  - `rightShoulder` / `leftShoulder`: `x[-75,170]`, `z[-15,155]`, `y[-85,85]`
+  - `rightElbow` / `leftElbow`: `x[0,150]`
+  - `rightWrist` / `leftWrist`: `x[-75,75]`, `z[-45,45]`, `y[-90,90]`
+  - `rightHip` / `leftHip`: `x[-55,125]`, `z[-20,65]`, `y[-55,55]`
+  - `rightKnee` / `leftKnee`: `x[0,145]`
+  - `rightAnkle` / `leftAnkle`: `x[-50,45]`, `z[-30,30]`
+
+**角度正负号约定**（微调 `joints` 时务必遵守）：
+- `hip.x > 0` 为大腿前抬；`hip.x < 0` 为大腿后伸。
+- `knee.x > 0` 为小腿向后屈曲（始终 ≥ `0°`）。
+- `ankle.x < 0` 为勾脚（脚跟着地）；`ankle.x > 0` 为踮脚蹬离。
+- 左右摆臂遵循自然对侧规律（左腿前抬时右手前摆、左手后摆）。
 
 ---
 
@@ -219,8 +264,42 @@ description: >
 { "type": "add_object_choreo", "preset": "turntable" }
 ```
 
+11. **控制单人模型步态骨骼循环 `set_prop_gait`**（默认作用于当前选中人物，也可传 `targetName` 按名称/样式定位）：
+```json
+{
+  "type": "set_prop_gait",
+  "targetName": "doll",
+  "mode": "walk",
+  "speed": 1.1,
+  "amplitude": 1.0,
+  "phaseOffset": 0.0,
+  "syncTimeline": true,
+  "isPlaying": true
+}
+```
+- 暂停在特定相位：`{ "type": "set_prop_gait", "mode": "run", "phaseOffset": 0.25, "isPlaying": false }`
+- 定格为可微调静态姿态：`{ "type": "set_prop_gait", "bake": true }`
+- 关闭步态循环：`{ "type": "set_prop_gait", "mode": "off" }`
+
+12. **调整单人模型静态姿势或关节角度 `set_prop_pose`**（可单独使用 `preset`、`joints` 或 `reset`，也可在 `preset` 基础上叠加 `joints` 微调）：
+```json
+{
+  "type": "set_prop_pose",
+  "targetName": "doll",
+  "preset": "point",
+  "joints": {
+    "head": { "y": -18, "x": -6 },
+    "rightShoulder": { "x": 85, "z": 12 },
+    "rightElbow": { "x": 18 }
+  }
+}
+```
+- 重置为默认站姿：`{ "type": "set_prop_pose", "reset": true }`
+
 ### 编排最佳实践
 - 尽量遵循经典叙事节奏：**远景/全景建立空间 → 中景/侧拍交代关系 → 近景/特写突出细节 → 拉远/鸟瞰收束情绪**。
 - 焦段配合景别：大场面/低角仰拍用 `18–28mm`，叙事中景用 `35–50mm`，近景/特写/过肩用 `85–120mm`。
+- **人物动作与运镜配合**：需要行进感时先用 `set_prop_gait`（`syncTimeline: true`）驱动四肢循环，再叠加 `add_object_choreo`（如 `forward_back` / `arc_patrol`）让角色产生真实位移；需要静态定格抓拍某帧姿势时，可先用 `phaseOffset` 选定迈步瞬间，再发 `bake: true` 或直接用 `set_prop_pose` 叠微调关节。
+- 多人站位时可通过不同 `phaseOffset`（如 `0`、`0.35`、`0.65`）错开步态相位，避免所有人物动作机械同步。
 - 构建完分镜后通常附带 `"fitTimeline": true, "openTimeline": true`，让底部动画时间轴立刻对齐并可见，方便用户一键播放预演。
-- 只在 JSON 中使用上述真实存在的枚举值，不要编造不存在的模型名、物体名或参数名。
+- 只在 JSON 中使用上述真实存在的枚举值与关节键名，不要编造不存在的模型名、物体名或参数名。

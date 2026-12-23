@@ -411,6 +411,151 @@ function injectSkillIntoHistoryInput(inputSteps, skillText, sceneContextBlock) {
   return cloned;
 }
 
+function isBlockedMetadataHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata.internal') return true;
+  if (host.startsWith('169.254.') || host.startsWith('::ffff:169.254.')) return true;
+  return false;
+}
+
+function normalizeGatewayBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return { ok: false, error: '请填写网关接口地址 (Base URL)。' };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '网关接口地址格式无效，请填写完整 http:// 或 https:// 地址。' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: '仅支持 http:// 或 https:// 协议的网关地址。' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: '接口地址请勿包含用户名或密码凭据。' };
+  }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    return { ok: false, error: '该接口地址不允许访问，请填写合法的模型服务地址。' };
+  }
+  let clean = parsed.toString().replace(/\/+$/, '');
+  clean = clean.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '');
+  return { ok: true, baseUrl: clean };
+}
+
+function extractClientGatewayKey(req) {
+  const raw = req?.get?.('x-gateway-api-key');
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/[\r\n]/.test(trimmed) || trimmed.length > 512) return '';
+  return trimmed.replace(/^Bearer\s+/i, '').trim();
+}
+
+function buildGatewayHeaders(authMode, req) {
+  const headers = { 'Content-Type': 'application/json' };
+  const clientKey = extractClientGatewayKey(req);
+
+  if (clientKey) {
+    headers.Authorization = `Bearer ${clientKey}`;
+    return { ok: true, headers };
+  }
+
+  if (authMode === 'env_bearer') {
+    const gwKey = String(process.env.GATEWAY_API_KEY || '').trim();
+    if (!gwKey) {
+      return {
+        ok: false,
+        error: '已选择服务端环境变量 Bearer 鉴权，但未检测到 GATEWAY_API_KEY。请在「Settings > Secrets」或运行环境配置，或改为在卡片中填入 API Key。',
+      };
+    }
+    headers.Authorization = `Bearer ${gwKey}`;
+    return { ok: true, headers };
+  }
+
+  if (authMode === 'card_key') {
+    return {
+      ok: false,
+      error: '当前 API 卡片未填入 API Key（密钥仅保存在内存，刷新页面后需重新填写）。请点击卡片「编辑」输入密钥后再试。',
+    };
+  }
+
+  return { ok: true, headers };
+}
+
+function buildOpenAiMessages(messages, { systemInstruction = '', skillText = '', sceneContextBlock = '' } = {}) {
+  const out = [];
+  const systemParts = [systemInstruction];
+  if (skillText) {
+    systemParts.push(`【项目技能上下文（仅注入一次）】\n${skillText}`);
+  }
+  out.push({ role: 'system', content: systemParts.filter(Boolean).join('\n\n') });
+
+  const valid = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && (m.role === 'user' || m.role === 'model'));
+  const recent = valid.slice(-16);
+  const lastUserIdx = (() => {
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      if (recent[i].role === 'user') return i;
+    }
+    return -1;
+  })();
+
+  for (let i = 0; i < recent.length; i += 1) {
+    const msg = recent[i];
+    const role = msg.role === 'model' ? 'assistant' : 'user';
+    if (role === 'assistant') {
+      const txt = String(msg.text || '').trim();
+      if (txt) out.push({ role: 'assistant', content: txt });
+      continue;
+    }
+
+    const parts = [];
+    if (i === lastUserIdx && sceneContextBlock) {
+      parts.push({ type: 'text', text: sceneContextBlock.trim() });
+    }
+    const refNote = formatReferencedObjectsNote(msg.referencedObjects);
+    if (refNote) {
+      parts.push({ type: 'text', text: refNote });
+    }
+
+    const includeBinary = i >= lastUserIdx - 1;
+    const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+    for (const att of atts) {
+      if (!att || typeof att !== 'object') continue;
+      const name = String(att.name || '未命名文件').slice(0, 120);
+      const mime = String(att.mimeType || 'application/octet-stream').toLowerCase();
+      if (att.kind === 'text' && typeof att.textContent === 'string') {
+        parts.push({ type: 'text', text: `【附件文本：${name}】\n${att.textContent.slice(0, 60000)}` });
+      } else if (includeBinary && mime.startsWith('image/') && att.dataBase64) {
+        const cleanB64 = String(att.dataBase64).replace(/^data:[^;]+;base64,/, '').trim();
+        if (cleanB64) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${mime === 'image/jpg' ? 'image/jpeg' : mime};base64,${cleanB64}` },
+          });
+        }
+      } else {
+        parts.push({ type: 'text', text: `【附件：${name}（${mime}）】` });
+      }
+    }
+
+    const text = String(msg.text || '').trim();
+    if (text) {
+      parts.push({ type: 'text', text });
+    } else if (parts.length > 0) {
+      parts.push({ type: 'text', text: '请分析以上附件内容，并给出分镜方面的专业建议。' });
+    }
+
+    if (!parts.length) continue;
+    const onlyText = parts.every((p) => p.type === 'text');
+    out.push({
+      role: 'user',
+      content: onlyText ? parts.map((p) => p.text).join('\n\n') : parts,
+    });
+  }
+  return out;
+}
+
 function registerApiRoutes(app) {
   app.use('/api', express.json({ limit: '36mb' }));
 
@@ -420,11 +565,243 @@ function registerApiRoutes(app) {
       models: AI_STORYBOARD_MODELS,
       defaultModel: AI_STORYBOARD_MODELS[0].id,
       configured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+      gatewayKeyConfigured: Boolean(String(process.env.GATEWAY_API_KEY || '').trim()),
       skills: skills.names,
     });
   });
 
+  app.post('/api/ai-storyboard/gateway/test', async (req, res) => {
+    const { baseUrl, authMode = 'none', timeoutSec = 15 } = req.body || {};
+    const urlRes = normalizeGatewayBaseUrl(baseUrl);
+    if (!urlRes.ok) {
+      res.status(400).json({ ok: false, error: urlRes.error });
+      return;
+    }
+    const headerRes = buildGatewayHeaders(authMode, req);
+    if (!headerRes.ok) {
+      res.status(400).json({ ok: false, error: headerRes.error });
+      return;
+    }
+
+    const timeoutMs = Math.max(3000, Math.min(60000, (Number(timeoutSec) || 15) * 1000));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const t0 = Date.now();
+    try {
+      const upstream = await fetch(`${urlRes.baseUrl}/models`, {
+        method: 'GET',
+        headers: headerRes.headers,
+        signal: ctrl.signal,
+      });
+      const latencyMs = Date.now() - t0;
+      const rawText = await upstream.text().catch(() => '');
+      let json = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        json = null;
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          ok: false,
+          status: upstream.status,
+          latencyMs,
+          error: json?.error?.message || `网关返回 HTTP ${upstream.status}`,
+        });
+        return;
+      }
+      const list = Array.isArray(json?.data)
+        ? json.data.map((item) => item?.id).filter((id) => typeof id === 'string' && id.trim())
+        : (Array.isArray(json?.models)
+          ? json.models.map((item) => (typeof item === 'string' ? item : (item?.name || item?.id))).filter(Boolean)
+          : []);
+      res.json({
+        ok: true,
+        status: upstream.status,
+        latencyMs,
+        models: [...new Set(list)].slice(0, 60),
+      });
+    } catch (err) {
+      const msg = err?.name === 'AbortError'
+        ? '连接网关超时，请检查本地或第三方服务是否已启动。'
+        : `无法连接网关：${err?.message || '网络错误'}`;
+      res.status(502).json({ ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   app.post('/api/ai-storyboard/chat', async (req, res) => {
+    const {
+      provider = 'gemini',
+      model: requestedModel,
+      gatewayConfig,
+      messages,
+      sceneContext,
+      customSystemPrompt,
+      previousInteractionId,
+      skillInjected,
+    } = req.body || {};
+
+    const baseSystemInstruction = String(customSystemPrompt || '').trim() || DEFAULT_SYSTEM_INSTRUCTION;
+    const sceneContextBlock = buildContextBlock(sceneContext);
+
+    if (provider === 'gateway') {
+      const gwCfg = gatewayConfig && typeof gatewayConfig === 'object' ? gatewayConfig : {};
+      const urlRes = normalizeGatewayBaseUrl(gwCfg.baseUrl);
+      if (!urlRes.ok) {
+        res.status(400).json({ code: 'GATEWAY_BAD_URL', error: urlRes.error });
+        return;
+      }
+      const gwModelId = String(gwCfg.modelId || '').trim();
+      if (!gwModelId) {
+        res.status(400).json({ code: 'GATEWAY_NO_MODEL', error: '请先在「模型与环境设置」填写网关模型名称 (Model ID)。' });
+        return;
+      }
+      const headerRes = buildGatewayHeaders(gwCfg.authMode, req);
+      if (!headerRes.ok) {
+        res.status(400).json({ code: 'GATEWAY_NO_KEY', error: headerRes.error });
+        return;
+      }
+
+      const skills = loadProjectSkills();
+      const openAiMessages = buildOpenAiMessages(messages, {
+        systemInstruction: baseSystemInstruction,
+        skillText: skills.text,
+        sceneContextBlock,
+      });
+      if (openAiMessages.length <= 1) {
+        res.status(400).json({ code: 'EMPTY_INPUT', error: '请至少输入文字或附加一个图片/文件后再发送。' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+      let clientAborted = false;
+      const upstreamCtrl = new AbortController();
+      const timeoutMs = Math.max(10000, Math.min(300000, (Number(gwCfg.timeoutSec) || 60) * 1000));
+      const timer = setTimeout(() => upstreamCtrl.abort(), timeoutMs);
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          upstreamCtrl.abort();
+        }
+      });
+
+      const temp = Number.isFinite(Number(gwCfg.temperature))
+        ? Math.max(0, Math.min(1.5, Number(gwCfg.temperature)))
+        : 0.7;
+
+      try {
+        const upstream = await fetch(`${urlRes.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: headerRes.headers,
+          body: JSON.stringify({
+            model: gwModelId,
+            messages: openAiMessages,
+            stream: true,
+            temperature: temp,
+          }),
+          signal: upstreamCtrl.signal,
+        });
+
+        if (!upstream.ok) {
+          const errRaw = await upstream.text().catch(() => '');
+          let errMsg = `网关调用失败（HTTP ${upstream.status}）`;
+          try {
+            const parsed = JSON.parse(errRaw);
+            if (parsed?.error?.message) errMsg = parsed.error.message;
+          } catch {
+            if (errRaw) errMsg = `${errMsg}: ${errRaw.slice(0, 180)}`;
+          }
+          writeSse(res, { type: 'error', code: 'GATEWAY_HTTP_ERROR', error: errMsg });
+          return;
+        }
+
+        const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+        let emittedText = false;
+
+        if (ctype.includes('application/json')) {
+          const json = await upstream.json().catch(() => null);
+          const msg = json?.choices?.[0]?.message;
+          if (msg?.reasoning_content) {
+            writeSse(res, { type: 'thought', text: String(msg.reasoning_content) });
+          }
+          if (msg?.content) {
+            emittedText = true;
+            writeSse(res, { type: 'delta', text: String(msg.content) });
+          }
+        } else if (upstream.body) {
+          const reader = upstream.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buf = '';
+          while (!clientAborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || '';
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              let evt;
+              try {
+                evt = JSON.parse(payload);
+              } catch {
+                continue;
+              }
+              const delta = evt?.choices?.[0]?.delta;
+              if (delta?.reasoning_content) {
+                writeSse(res, { type: 'thought', text: String(delta.reasoning_content) });
+              }
+              if (typeof delta?.content === 'string' && delta.content) {
+                emittedText = true;
+                writeSse(res, { type: 'delta', text: delta.content });
+              } else if (Array.isArray(delta?.content)) {
+                const joined = delta.content
+                  .map((part) => (typeof part === 'string' ? part : (part?.text || '')))
+                  .join('');
+                if (joined) {
+                  emittedText = true;
+                  writeSse(res, { type: 'delta', text: joined });
+                }
+              }
+            }
+          }
+        }
+
+        if (!clientAborted) {
+          if (!emittedText) {
+            writeSse(res, { type: 'delta', text: '网关已完成响应，但未返回文本内容。' });
+          }
+          writeSse(res, {
+            type: 'done',
+            model: `gw:${gwModelId}`,
+            interactionId: '',
+            skillInjected: false,
+            mode: 'gateway',
+          });
+        }
+      } catch (err) {
+        if (!clientAborted) {
+          const msg = err?.name === 'AbortError'
+            ? '网关响应超时，请检查模型服务负载或调大超时时间。'
+            : `网关请求异常：${err?.message || '连接失败'}`;
+          writeSse(res, { type: 'error', code: 'GATEWAY_ERROR', error: msg });
+        }
+      } finally {
+        clearTimeout(timer);
+        if (!res.writableEnded) res.end();
+      }
+      return;
+    }
+
     const ai = getGeminiClient();
     if (!ai) {
       res.status(500).json({
@@ -434,21 +811,9 @@ function registerApiRoutes(app) {
       return;
     }
 
-    const {
-      model: requestedModel,
-      messages,
-      sceneContext,
-      customSystemPrompt,
-      previousInteractionId,
-      skillInjected,
-    } = req.body || {};
-
     const model = MODEL_ID_SET.has(requestedModel) ? requestedModel : AI_STORYBOARD_MODELS[0].id;
     const prevId = typeof previousInteractionId === 'string' ? previousInteractionId.trim() : '';
     const canContinue = Boolean(prevId && skillInjected);
-
-    const baseSystemInstruction = String(customSystemPrompt || '').trim() || DEFAULT_SYSTEM_INSTRUCTION;
-    const sceneContextBlock = buildContextBlock(sceneContext);
 
     const initialInput = canContinue
       ? buildSingleTurnInput(messages, { sceneContextBlock })

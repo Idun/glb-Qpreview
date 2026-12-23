@@ -1,6 +1,6 @@
 {
-  "name": "GLB Studio",
-  "description": "通用 GLB 预览、分镜布景、AI 分镜对话与截图工作台。",
+  "name": "三维模型工坊",
+  "description": "面向三维模型的在线浏览、节点编辑、动画调节与格式导出工作台。",
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

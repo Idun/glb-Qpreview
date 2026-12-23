@@ -76,6 +76,7 @@
         <button class="btn primary icon-btn" id="btnShot" title="下载当前画面 PNG (P)"><span class="qi" data-qi="camera"></span><span>截屏</span></button>
         <button class="btn ghost icon-btn" id="btnShotGrid" title="一键生成四视角（全览、俯视、正视、侧视）多宫格对比截图预览与下载"><span class="qi" data-qi="layout-grid"></span><span>多宫格</span></button>
         <button class="btn ghost icon-only" id="btnHelp" title="快捷键"><span class="qi" data-qi="question"></span></button>
+        <button class="btn ghost icon-only" id="btnModelSettings" title="模型与环境设置"><span class="qi" data-qi="settings"></span></button>
       </div>
     </header>
 
@@ -199,14 +200,14 @@
           <span class="panel-title">场景属性</span>
         </div>
         <div class="panel-scroll" id="panelScroll">
-        <section class="group">
+        <section class="group" data-panel-section="model">
         <h3>模型 <span class="tag" id="modelCount">0</span></h3>
         <button class="btn primary wide" id="btnOpenLocal" title="从本机选择任意 GLB 文件，无需放进源码目录">打开本地 GLB…</button>
         <select id="modelSelect"></select>
         <p class="hint">任一方式均可：<b>打开本地 GLB</b> 选本机任意文件 · 下拉选内置模型（自动扫描 <code>src/models/*.glb</code>，丢进目录即出现）· 把 GLB 直接拖进窗口。均无需改代码。</p>
       </section>
 
-      <section class="group" id="lensFrameGroup">
+      <section class="group" id="lensFrameGroup" data-panel-section="lens">
         <div class="lens-frame-head">
           <h3 class="lens-frame-title">镜头设置</h3>
           <button type="button" class="btn ghost icon-only lens-shot-btn" id="btnLensFrameShot" title="按当前镜头尺寸截图导出 (P)" aria-label="按当前镜头尺寸截图导出">
@@ -281,7 +282,7 @@
         </div>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="layers">
         <h3>图层 <span class="tag" id="layerCount">0</span></h3>
         <div class="chips" id="layerPresets">
           <button data-layer="all" class="on">全部显示</button>
@@ -296,7 +297,7 @@
         <p class="hint">点分组名前的三角展开逐项控制：墙体默认展开，可单独显隐每一面墙；其他组同样可展开到具体节点。一级勾选框支持半选（部分节点可见）。不改模型、不另存副本。剖切平面从顶部裁掉高于该高度的部分；URL 可写 <code>&amp;hide=wall_east,win2_glass</code>、<code>&amp;layers=noWalls</code>、<code>&amp;clip=1&amp;clipH=45</code>。</p>
       </section>
 
-      <section class="group" id="materialGroup">
+      <section class="group" id="materialGroup" data-panel-section="material">
         <h3>材质编辑 <span class="tag" id="matTargetTag">未选中</span></h3>
         <div class="mat-empty hint" id="matEmptyHint">点击 3D 模型表面即可选中并实时修改其颜色、金属度、粗糙度与透明度。</div>
         <div class="mat-controls hidden" id="matControls">
@@ -331,7 +332,7 @@
         </div>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="agents">
         <h3>场景人物 <span class="tag" id="agentCount">0</span></h3>
         <label class="check"><input type="checkbox" id="chkAgents" checked /><span>显示走动人物（默认开启）</span></label>
         <label class="row"><span>走动人数</span><input type="range" id="agentN" min="0" max="24" step="1" value="6" /><output id="agentNOut">6</output></label>
@@ -377,7 +378,7 @@
         <p class="hint">自动记忆所选样式与随机方案，可一键切换预设或组合高矮胖瘦、男女老幼与几人结伴。URL 可用 <code>?agents=5</code>。</p>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="camera">
         <h3>
           <span>机位</span>
           <label class="cam-preview-switch" data-tip="开启/关闭机位预览图" data-key="V">
@@ -494,7 +495,7 @@
         <div class="dir-slot-list" id="directorSlotList"></div>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="env">
         <h3>环境贴图</h3>
         <select id="envPreset">
           <option value="studio">影棚柔光</option>
@@ -521,7 +522,7 @@
         <label class="check"><input type="checkbox" id="chkShowBg" checked /><span>显示背景</span></label>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="light">
         <h3>光源</h3>
         <div class="seg" id="segLightPreset">
           <button data-lp="daylight" class="on">日间</button>
@@ -538,7 +539,7 @@
         <label class="check"><input type="checkbox" id="chkShadow" checked /><span>开启阴影</span></label>
       </section>
 
-      <section class="group">
+      <section class="group" data-panel-section="render">
         <h3>画面</h3>
         <label class="row"><span>曝光</span><input type="range" id="exposure" min="0.1" max="3" step="0.01" value="1" /><output id="exposureOut">1.00</output></label>
         <select id="toneMapping">
@@ -560,7 +561,7 @@
         <p class="hint" id="shotModeHint">单张截图尺寸 = 浏览器窗口尺寸；多宫格支持生成全览、俯视、正视、侧视 4 视角对比图预览与下载。</p>
       </section>
 
-      <section class="group" id="postGroup">
+      <section class="group" id="postGroup" data-panel-section="post">
         <h3>后期处理</h3>
         <label class="row">
           <span>预设</span>

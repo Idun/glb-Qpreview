@@ -5,6 +5,7 @@
  * ==========================================================*/
 import { ALL_CAM_PRESETS } from './cameraPresets.js';
 import { normalizeCameraMove } from './cameraMoves.js';
+import { GAIT_MODE_MAP } from './gaitCycle.js';
 
 const SHOT_SIZE_TO_PRESET = {
   '远景': 'long_shot',
@@ -143,6 +144,26 @@ export function summarizeGlbAction(action) {
       return `时间轴：${TIMELINE_ACTION_LABELS[action.action] || action.action || '操作'}`;
     case 'add_object_choreo':
       return `运动编排：${CHOREO_LABELS[action.preset] || action.preset || '预设'}`;
+    case 'set_prop_gait': {
+      if (action.bake) return '定格步态为静态姿态';
+      const parts = [];
+      if (action.mode) parts.push(GAIT_MODE_MAP[action.mode]?.label || action.mode);
+      if (Number.isFinite(Number(action.speed))) parts.push(`倍速${Number(action.speed).toFixed(1)}x`);
+      if (Number.isFinite(Number(action.amplitude))) parts.push(`幅度${Number(action.amplitude).toFixed(2)}`);
+      if (Number.isFinite(Number(action.phaseOffset))) parts.push(`相位${Math.round(Number(action.phaseOffset) * 100)}%`);
+      if (typeof action.syncTimeline === 'boolean') parts.push(action.syncTimeline ? '同步时间轴' : '独立播放');
+      if (typeof action.isPlaying === 'boolean') parts.push(action.isPlaying ? '继续播放' : '暂停');
+      return `步态循环：${parts.join(' · ') || '更新'}`;
+    }
+    case 'set_prop_pose': {
+      if (action.reset) return '重置单人模型关节姿势';
+      const parts = [];
+      if (action.preset) parts.push(`预设:${action.preset}`);
+      if (action.joints && typeof action.joints === 'object') {
+        parts.push(`微调${Object.keys(action.joints).length}个关节`);
+      }
+      return `人物姿势：${parts.join(' · ') || '更新'}`;
+    }
     default:
       return `指令：${action.type}`;
   }
@@ -254,6 +275,28 @@ async function captureAndBuildShot(studio, getContext, item, indexHint) {
     sceneState,
     createdAt: Date.now(),
   };
+}
+
+function resolvePoseablePropTarget(studio, targetName = '') {
+  if (!studio?.propSystem || !studio?.isPoseablePropStyle) return null;
+  const items = Array.isArray(studio.propSystem.items) ? studio.propSystem.items : [];
+  const poseables = items.filter((p) => p?.userData?.isStandaloneProp && studio.isPoseablePropStyle(p.userData?.propStyle));
+  if (!poseables.length) return null;
+  const rawName = String(targetName || '').trim().toLowerCase();
+  if (rawName) {
+    const matched = poseables.find((p) => {
+      const nm = String(p.name || '').toLowerCase();
+      const lbl = String(p.userData?.label || '').toLowerCase();
+      const style = String(p.userData?.propStyle || '').toLowerCase();
+      return nm === rawName || lbl === rawName || nm.includes(rawName) || lbl.includes(rawName) || style === rawName;
+    });
+    if (matched) return matched;
+  }
+  const sel = studio.getSelectedObject?.();
+  if (sel?.userData?.isStandaloneProp && studio.isPoseablePropStyle(sel.userData?.propStyle)) {
+    return sel;
+  }
+  return poseables[poseables.length - 1];
 }
 
 /**
@@ -513,6 +556,61 @@ export async function executeGlbActions(payload, { getContext, storyboardApi } =
           tl.applyObjectChoreoPreset(action.preset);
           executed += 1;
           logs.push(summarizeGlbAction(action));
+          break;
+        }
+        case 'set_prop_gait': {
+          const target = resolvePoseablePropTarget(studio, action.targetName);
+          if (!target) {
+            logs.push('场景中没有可调姿势的单人模型（doll / robot）');
+            break;
+          }
+          studio.selectTarget?.(target);
+          if (action.bake) {
+            if (studio.bakePropGaitPose?.(target)) {
+              executed += 1;
+              logs.push('已定格步态为静态姿态');
+            } else {
+              logs.push('定格步态失败');
+            }
+            break;
+          }
+          const patch = {};
+          if (typeof action.mode === 'string' && GAIT_MODE_MAP[action.mode]) patch.mode = action.mode;
+          if (Number.isFinite(Number(action.speed))) patch.speed = Number(action.speed);
+          if (Number.isFinite(Number(action.amplitude))) patch.amplitude = Number(action.amplitude);
+          if (Number.isFinite(Number(action.phaseOffset))) patch.phaseOffset = Number(action.phaseOffset);
+          if (typeof action.syncTimeline === 'boolean') patch.syncTimeline = action.syncTimeline;
+          if (typeof action.isPlaying === 'boolean') patch.isPlaying = action.isPlaying;
+          if (Number.isFinite(Number(action.pausedPhase))) patch.pausedPhase = Number(action.pausedPhase);
+          if (!Object.keys(patch).length) {
+            logs.push('缺少有效的步态参数');
+            break;
+          }
+          if (studio.setPropGaitConfig?.(target, patch, { recordHistory: true })) {
+            executed += 1;
+            logs.push(summarizeGlbAction(action));
+          } else {
+            logs.push('应用步态循环失败');
+          }
+          break;
+        }
+        case 'set_prop_pose': {
+          const target = resolvePoseablePropTarget(studio, action.targetName);
+          if (!target) {
+            logs.push('场景中没有可调姿势的单人模型（doll / robot）');
+            break;
+          }
+          studio.selectTarget?.(target);
+          const ok = studio.applyPropPosePreset?.(target, action.preset || '', {
+            reset: Boolean(action.reset),
+            joints: action.joints && typeof action.joints === 'object' ? action.joints : null,
+          });
+          if (ok) {
+            executed += 1;
+            logs.push(summarizeGlbAction(action));
+          } else {
+            logs.push(`未识别的姿势预设或关节参数（${action.preset || '自定义'}）`);
+          }
           break;
         }
         default:

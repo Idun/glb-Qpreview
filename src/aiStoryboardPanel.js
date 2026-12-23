@@ -16,40 +16,24 @@ import {
   parseGlbActionPayload,
   summarizeGlbAction,
 } from './aiSceneActions.js';
+import {
+  buildChatModelPayload,
+  getEffectiveModelValue,
+  getFullModelDisplayName,
+  getModelDropdownGroups,
+  refreshServerModelCapabilities,
+  selectModelValue,
+  shortModelDisplayName,
+  subscribeAiModelConfig,
+} from './aiModelConfig.js';
 
 const LEGACY_STORAGE_PREFIX = 'glb_studio_ai_storyboard_v1:';
 const SESSIONS_STORAGE_PREFIX = 'glb_studio_ai_sessions_v2:';
-const MODEL_PREF_KEY = 'glb_studio_ai_storyboard_model_v1';
 const AUTO_EXEC_PREF_KEY = 'glb_studio_ai_auto_exec_v1';
 const MAX_SESSIONS = 30;
 const MAX_ATTACHMENT_COUNT = 8;
 const MAX_BINARY_BYTES = 12 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1.5 * 1024 * 1024;
-
-// 默认模型列表（会在初始化时与服务端 /api/ai-storyboard/models 同步）
-const FALLBACK_MODELS = [
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    shortLabel: 'Helium',
-    tag: '推荐',
-    desc: '均衡快速，支持图文与文档多模态分镜分析',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    shortLabel: 'Hydrogen',
-    tag: '推理',
-    desc: '适合复杂剧情拆解、连续镜头调度与长文本',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    shortLabel: 'Flash Lite',
-    tag: '轻量',
-    desc: '极速响应，适合快速润色与简短分镜建议',
-  },
-];
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'srt', 'vtt', 'xml', 'yaml', 'yml',
@@ -75,15 +59,6 @@ function formatRelativeTime(ts) {
   const d = new Date(ts);
   const p = (v) => String(v).padStart(2, '0');
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-function shortModelLabel(model) {
-  if (!model) return '模型';
-  if (model.shortLabel) return model.shortLabel;
-  return String(model.label || model.id || '模型')
-    .replace(/^Gemini\s+/i, '')
-    .replace(/^4\s+/, '')
-    .replace(/^3\.5\s+/, '');
 }
 
 function makeSessionTitle(msgs) {
@@ -478,11 +453,7 @@ export function createAiStoryboardPanel(options = {}) {
   } = options;
 
   let modelKey = 'default';
-  let models = [...FALLBACK_MODELS];
-  let selectedModelId = readPref(MODEL_PREF_KEY, FALLBACK_MODELS[0].id);
-  if (!models.some((m) => m.id === selectedModelId)) {
-    selectedModelId = models[0].id;
-  }
+  let selectedModelId = getEffectiveModelValue();
 
   let autoExecActions = readPref(AUTO_EXEC_PREF_KEY, '0') === '1';
   let store = loadSessionsStore(modelKey, selectedModelId);
@@ -563,7 +534,7 @@ export function createAiStoryboardPanel(options = {}) {
     <div class="ai-sb-messages-wrap">
       <div class="ai-sb-messages" id="aiSbMessages" role="log" aria-live="polite"></div>
       <div class="ai-sb-msg-rail is-empty" id="aiSbMsgRail" aria-label="提问导航"></div>
-      <div class="ai-sb-msg-preview hidden" id="aiSbMsgPreview" role="tooltip" aria-hidden="true"></div>
+      <div class="ai-sb-msg-preview" id="aiSbMsgPreview" role="tooltip" aria-hidden="true"></div>
     </div>
 
     <div class="ai-sb-composer">
@@ -643,78 +614,62 @@ export function createAiStoryboardPanel(options = {}) {
   const elImageInput = root.querySelector('#aiSbImageInput');
   const elFileInput = root.querySelector('#aiSbFileInput');
 
-  /* ---------- 2. 紧凑型模型下拉列表 ---------- */
-  function getSelectedModelObj() {
-    return models.find((m) => m.id === selectedModelId) || models[0];
-  }
-
+  /* ---------- 2. 紧凑型模型下拉列表（与模型与环境设置双向同步） ---------- */
   const modelTrigger = createCustomSelectTrigger({
     className: 'ai-sb-model-trigger',
-    label: shortModelLabel(getSelectedModelObj()),
-    title: '切换 Google AI Studio 模型',
+    label: shortModelDisplayName(selectedModelId),
+    title: '切换 AI 模型（内置 Gemini / 第三方与本地网关）',
     ariaLabel: '选择 AI 分镜模型',
   });
   elModelWrap.appendChild(modelTrigger.button);
 
   function syncModelTriggerLabel() {
-    const m = getSelectedModelObj();
-    modelTrigger.textEl.textContent = shortModelLabel(m);
-    modelTrigger.button.title = m ? `${m.label}${m.desc ? ` · ${m.desc}` : ''}` : '切换模型';
+    modelTrigger.textEl.textContent = shortModelDisplayName(selectedModelId);
+    modelTrigger.button.title = `当前模型：${getFullModelDisplayName(selectedModelId)}`;
   }
 
-  function setSelectedModel(nextId) {
-    const hit = models.find((m) => m.id === nextId);
-    if (!hit) return;
-    selectedModelId = hit.id;
-    writePref(MODEL_PREF_KEY, hit.id);
+  function setSelectedModel(nextId, { syncStore = true } = {}) {
+    if (syncStore) {
+      if (!selectModelValue(nextId, { reason: 'panel-dropdown' })) return;
+      selectedModelId = getEffectiveModelValue();
+    } else {
+      selectedModelId = nextId || getEffectiveModelValue();
+    }
     const sess = getActiveSession();
-    sess.modelId = hit.id;
+    sess.modelId = selectedModelId;
     persistStore();
     syncModelTriggerLabel();
   }
 
+  const unsubModelConfig = subscribeAiModelConfig(() => {
+    const nextEffective = getEffectiveModelValue();
+    if (nextEffective !== selectedModelId) {
+      setSelectedModel(nextEffective, { syncStore: false });
+    } else {
+      syncModelTriggerLabel();
+    }
+  });
+
   modelTrigger.button.addEventListener('click', () => {
     openCustomSelectMenu(modelTrigger.button, {
-      groups: [
-        {
-          label: 'Google AI Studio 模型',
-          items: models.map((m) => ({
-            value: m.id,
-            label: m.tag ? `${m.label} · ${m.tag}` : m.label,
-            title: m.desc || m.id,
-          })),
-        },
-      ],
+      groups: getModelDropdownGroups(),
       value: selectedModelId,
-      minWidth: 230,
+      minWidth: 236,
       onSelect: (val) => {
-        setSelectedModel(val);
-        onToast?.(`已切换模型：${getSelectedModelObj().label}`);
+        setSelectedModel(val, { syncStore: true });
+        onToast?.(`已切换模型：${getFullModelDisplayName(selectedModelId)}`);
       },
     });
   });
 
   async function fetchServerModels() {
-    try {
-      const res = await fetch('/api/ai-storyboard/models');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data?.models) && data.models.length > 0) {
-        models = data.models;
-        if (!models.some((m) => m.id === selectedModelId)) {
-          selectedModelId = data.defaultModel && models.some((m) => m.id === data.defaultModel)
-            ? data.defaultModel
-            : models[0].id;
-        }
-        syncModelTriggerLabel();
-      }
-      if (Array.isArray(data?.skills)) {
-        loadedSkills.splice(0, loadedSkills.length, ...data.skills);
-        syncContextHint();
-      }
-    } catch {
-      // 保留内置默认列表
+    const data = await refreshServerModelCapabilities();
+    if (Array.isArray(data?.skills)) {
+      loadedSkills.splice(0, loadedSkills.length, ...data.skills);
+      syncContextHint();
     }
+    selectedModelId = getEffectiveModelValue();
+    syncModelTriggerLabel();
   }
 
   /* ---------- 3. 对话历史抽屉与新建对话 ---------- */
@@ -1849,7 +1804,7 @@ export function createAiStoryboardPanel(options = {}) {
 
   function hideRailPreview() {
     hoveredDashEl = null;
-    elMsgPreview.classList.add('hidden');
+    elMsgPreview.classList.remove('is-open');
     elMsgPreview.setAttribute('aria-hidden', 'true');
     elMsgRail.querySelectorAll('.ai-sb-msg-dash.is-hovered').forEach((node) => {
       node.classList.remove('is-hovered');
@@ -1858,15 +1813,23 @@ export function createAiStoryboardPanel(options = {}) {
 
   function showRailPreview(dashEl, msg, userIndex) {
     clearTimeout(railHideTimer);
+    const wasOpen = elMsgPreview.classList.contains('is-open');
     hoveredDashEl = dashEl;
     elMsgRail.classList.add('is-visible');
     elMsgRail.querySelectorAll('.ai-sb-msg-dash.is-hovered').forEach((node) => {
       node.classList.toggle('is-hovered', node === dashEl);
     });
     renderPreviewContent(msg, userIndex);
-    elMsgPreview.classList.remove('hidden');
+    if (!wasOpen) {
+      elMsgPreview.classList.add('is-snap-pos');
+      positionPreviewForDash(dashEl);
+      void elMsgPreview.offsetWidth;
+      elMsgPreview.classList.remove('is-snap-pos');
+      elMsgPreview.classList.add('is-open');
+    } else {
+      positionPreviewForDash(dashEl);
+    }
     elMsgPreview.setAttribute('aria-hidden', 'false');
-    positionPreviewForDash(dashEl);
   }
 
   function scheduleHideRail() {
@@ -1972,7 +1935,7 @@ export function createAiStoryboardPanel(options = {}) {
     railScrollRaf = requestAnimationFrame(() => {
       railScrollRaf = 0;
       updateActiveRailFromScroll();
-      if (hoveredDashEl && !elMsgPreview.classList.contains('hidden')) {
+      if (hoveredDashEl && elMsgPreview.classList.contains('is-open')) {
         positionPreviewForDash(hoveredDashEl);
       }
     });
@@ -1986,7 +1949,7 @@ export function createAiStoryboardPanel(options = {}) {
     scheduleHideRail();
   };
 
-  elMessages.addEventListener('wheel', onMessagesWheel, { passive: true });
+  elMessagesWrap.addEventListener('wheel', onMessagesWheel, { passive: true });
   elMessages.addEventListener('scroll', onMessagesScroll, { passive: true });
   elMsgRail.addEventListener('pointerenter', onRailPointerEnter);
   elMsgRail.addEventListener('pointerleave', onRailPointerLeave);
@@ -2090,9 +2053,8 @@ export function createAiStoryboardPanel(options = {}) {
 
     const meta = document.createElement('div');
     meta.className = 'ai-sb-model-meta';
-    const modelObj = models.find((m) => m.id === msg.model);
     const metaLbl = document.createElement('span');
-    metaLbl.textContent = modelObj ? modelObj.label : (msg.model || getSelectedModelObj().label);
+    metaLbl.textContent = getFullModelDisplayName(msg.model || selectedModelId);
     meta.appendChild(metaLbl);
 
     const bubble = document.createElement('div');
@@ -2244,11 +2206,15 @@ export function createAiStoryboardPanel(options = {}) {
     syncSendBtnState();
     abortCtrl = new AbortController();
 
-    // 同一模型续聊且技能已在首轮写入上下文时，仅发送本轮最新消息以复用云端记忆并节省重复 token
+    const modelReq = buildChatModelPayload(assistantMsg.model);
+    const isGatewayMode = modelReq.provider === 'gateway';
+
+    // 同一 Gemini 模型续聊且技能已在首轮写入上下文时，仅发送本轮最新消息以复用云端记忆并节省重复 token
     const canContinue = Boolean(
-      sess.lastInteractionId
+      !isGatewayMode
+      && sess.lastInteractionId
       && sess.skillSent
-      && (!sess.lastModelId || sess.lastModelId === assistantMsg.model)
+      && (!sess.lastModelId || sess.lastModelId === modelReq.model)
     );
     const validMessages = sess.messages.filter((m) => m.id !== assistantMsg.id && !m.error);
     const messagesToSend = canContinue
@@ -2280,11 +2246,17 @@ export function createAiStoryboardPanel(options = {}) {
     const turnRefs = lastUserWithRefs ? lastUserWithRefs.referencedObjects : [];
 
     try {
+      const reqHeaders = { 'Content-Type': 'application/json' };
+      if (isGatewayMode && modelReq.gatewayApiKey) {
+        reqHeaders['x-gateway-api-key'] = modelReq.gatewayApiKey;
+      }
       const res = await fetch('/api/ai-storyboard/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: reqHeaders,
         body: JSON.stringify({
-          model: assistantMsg.model,
+          provider: modelReq.provider,
+          model: modelReq.model,
+          gatewayConfig: modelReq.gatewayConfig,
           messages: payloadMessages,
           sceneContext: buildSceneContext(turnRefs),
           previousInteractionId: canContinue ? sess.lastInteractionId : '',
@@ -2688,6 +2660,7 @@ export function createAiStoryboardPanel(options = {}) {
     setSelectedModel,
     dispose() {
       stopStreaming();
+      unsubModelConfig();
       clearTimeout(clearAllTimer);
       clearTimeout(wheelScrollTimer);
       clearTimeout(navHighlightTimer);
